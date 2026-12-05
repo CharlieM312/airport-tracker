@@ -34,7 +34,7 @@ jobs:
                 yarn install --immutable
             - name: Run tests
               run: |
-                yarn test
+                yarn test:ci
     lint:
         runs-on: ubuntu-latest
         name: Lint

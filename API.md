@@ -54,6 +54,7 @@ Cloudflare Worker + D1 API for tracking airport visits, flight legs, airport ref
 | `label` | `TEXT NOT NULL` | User-defined label (e.g., `iOS Shortcut`, `CLI Script`) |
 | `key_prefix` | `TEXT NOT NULL` | Display prefix (`atk_7f9aB2c1...`) |
 | `key_hash` | `TEXT NOT NULL UNIQUE` | SHA-256 hex digest of the raw `atk_...` key |
+| `scopes` | `TEXT NOT NULL` | Comma-separated least-privilege scopes (`visits:write,account:read` by default; supports `account:write`, `admin`) |
 | `created_at` | `DATETIME` | Timestamp when the key was created |
 | `last_used_at` | `DATETIME` | Timestamp when the key was last used |
 | `expires_at` | `INTEGER` | Optional epoch ms expiration timestamp |
@@ -77,6 +78,7 @@ Cloudflare Worker + D1 API for tracking airport visits, flight legs, airport ref
 | `credential_id` | `TEXT NOT NULL UNIQUE` | Base64URL-encoded WebAuthn credential ID |
 | `public_key` | `TEXT NOT NULL` | Base64URL-encoded SPKI (`ES256` or `RS256`) public key |
 | `label` | `TEXT` | User-friendly name (e.g., `YubiKey 5 NFC`, `Security Key #1`) |
+| `sign_count` | `INTEGER NOT NULL DEFAULT 0` | Monotonic WebAuthn authenticator signature counter |
 | `created_at` | `DATETIME` | Timestamp when the passkey was registered |
 
 ### `airports` (Reference Table)
@@ -164,18 +166,18 @@ Remove/disable 2FA methods for the signed-in user:
 ### 6. `POST /api/webauthn/register-options` & `POST /api/webauthn/register-verify` *(Protected)*
 Enrolls a YubiKey / FIDO2 security key or passkey for the signed-in user (multiple passkeys per user supported):
 - `POST /api/webauthn/register-options` returns `{ challenge, rpId, pubKeyCredParams, excludeCredentials }`.
-- `POST /api/webauthn/register-verify` accepts `{ credential_id, public_key, label? }` (SPKI Base64URL) and adds it to `user_passkeys`, returning `{ success: true, passkey_count }`.
+- `POST /api/webauthn/register-verify` accepts `{ credential_id, public_key, client_data_json, authenticator_data?, label? }`, verifies `challenge`, `origin`, `type === "webauthn.create"`, and SPKI key validity, and adds it to `user_passkeys`, returning `{ success: true, passkey_count }`.
 
-### 5. `POST /api/webauthn/login-options` & `POST /api/webauthn/login-verify` *(Public)*
+### 7. `POST /api/webauthn/login-options` & `POST /api/webauthn/login-verify` *(Public)*
 Authenticates a user with their enrolled YubiKey / security key:
 - `POST /api/webauthn/login-options` accepts `{ username, password? }` and returns `{ challenge, rpId, allowCredentials }`.
-- `POST /api/webauthn/login-verify` verifies the ECDSA P-256 signature over `authenticatorData || SHA-256(clientDataJSON)` using Web Crypto and returns `{ success: true, token, username }`.
+- `POST /api/webauthn/login-verify` verifies `clientDataJSON` (`challenge`, `origin`, `type === "webauthn.get"`), `authenticatorData` (`rpIdHash`, User Present `UP` flag, monotonic `sign_count`), and the ECDSA P-256 / RS256 signature using Web Crypto, then returns `{ success: true, token, username }`.
 
 ### 8. `GET /api/oauth/providers`, `POST /api/oauth/options`, & `POST /api/oauth/login` *(Public)*
 Supports signing in with **GitHub, Google, Microsoft (Entra / Personal), and Apple** with automatic **Admin Approval** gating for new accounts:
 1. **`GET /api/oauth/providers` (or `POST /api/oauth/options`)**: Issues a one-time CSRF `state` token in `oauth_states` and returns configured provider Client IDs (`GITHUB_CLIENT_ID`, `GOOGLE_CLIENT_ID`, `MICROSOFT_CLIENT_ID`, `APPLE_CLIENT_ID`).
 2. **`POST /api/oauth/login`**:
-   - Accepts `{ provider: "github" | "google" | "microsoft" | "apple", state?, code?, redirect_uri?, id_token?, provider_user_id?, email?, display_name?, username?, totp_code? }`.
+   - Accepts `{ provider: "github" | "google" | "microsoft" | "apple", state, code?, redirect_uri?, id_token?, username?, totp_code? }`. Requires a valid one-time `state` nonce and either a server-exchanged authorization `code` or a cryptographically verified OIDC `id_token` (JWKS `RS256`/`ES256`, `iss`, `aud`, `exp`).
    - Exchanges authorization `code` values automatically for **GitHub** (`GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET`), **Google** (`GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` via `https://oauth2.googleapis.com/token`), and **Microsoft** (`MICROSOFT_CLIENT_ID` / `MICROSOFT_CLIENT_SECRET` via `https://login.microsoftonline.com/common/oauth2/v2.0/token`).
    - **If already linked to an `'approved'` user**: Issues a `session_token` and returns `{ success: true, token, username, provider, role, is_admin, status: "approved" }`.
    - **If new user (or `'pending'` user)**: Creates the user with `status = 'pending'` in `users` and links their OAuth identity in `user_oauth_accounts`, returning `202 Accepted` (or `403` on subsequent attempts while still pending):
@@ -192,7 +194,7 @@ Supports signing in with **GitHub, Google, Microsoft (Entra / Personal), and App
 
 ### 9. `POST /api/oauth/link` & `DELETE /api/oauth/link` *(Protected)*
 Links or unlinks a GitHub, Google, Microsoft, or Apple account to the currently signed-in user:
-- `POST /api/oauth/link`: Accepts `{ provider, code?, redirect_uri?, state?, provider_user_id?, id_token?, email?, display_name? }` and returns `{ success: true, oauth_accounts }`.
+- `POST /api/oauth/link`: Accepts `{ provider, state, code?, redirect_uri?, id_token? }` (requires `account:write` scope or interactive session) and returns `{ success: true, oauth_accounts }`.
 - `DELETE /api/oauth/link?provider=github` (or `?id=1`): Removes the linked OAuth account from the signed-in user.
 
 ### 10. `POST /api/register` *(Public)*
@@ -244,8 +246,8 @@ Multi-device session management (30-day session TTL):
 
 ### 14. `GET /api/api-keys`, `POST /api/api-keys`, & `DELETE /api/api-keys/:id` *(Protected)*
 Personal Access Tokens (`atk_...`) for logging flights from iOS Shortcuts, scripts, or CLI tools:
-- **`GET /api/api-keys`**: Lists all tokens (`id`, `label`, `key_prefix`, `created_at`, `last_used_at`, `expires_at`, `expired`).
-- **`POST /api/api-keys`**: Accepts `{ "label": "iOS Shortcut", "expires_in_days": 365 }`, stores only the SHA-256 hash in `user_api_keys`, and returns the raw `api_key` (`atk_...`) once (`201 Created`). Use it on any protected endpoint with `Authorization: Bearer atk_...`.
+- **`GET /api/api-keys`**: Lists all tokens (`id`, `label`, `key_prefix`, `scopes`, `created_at`, `last_used_at`, `expires_at`, `expired`).
+- **`POST /api/api-keys`**: Accepts `{ "label": "iOS Shortcut", "expires_in_days": 365, "scopes": ["visits:write", "account:read"] }`, stores only the SHA-256 hash in `user_api_keys`, and returns the raw `api_key` (`atk_...`) once (`201 Created`). Default keys carry `visits:write` and `account:read` scopes (sensitive account/2FA/key mutations require interactive sessions or explicit `account:write`, and admin endpoints require `admin` scope).
 - **`DELETE /api/api-keys/:id`** (or `DELETE /api/api-keys?id=1`): Revokes the specified API key.
 
 ### 15. `GET /api/admin/users`, `PATCH /api/admin/users/:username`, & `DELETE /api/admin/users/:username` *(Admin Only)*
@@ -264,7 +266,7 @@ Returns visits ordered by `visit_date DESC`, joined with the `airports` referenc
 **Query Parameters:**
 - `username` *(optional)*: Filter visits by username (uses composite index `idx_visits_user_date`).
 - `limit` *(optional)*: Max records to return (default `100`, max `500`).
-- `before` *(optional)*: Cursor pagination; returns visits with `visit_date < before` (`YYYY-MM-DD`).
+- `before` *(optional)*: Keyset cursor pagination (`YYYY-MM-DD:<id>` returned in the `x-next-cursor` response header, or `YYYY-MM-DD`). Ordered by `visit_date DESC, id DESC` so multiple flights on the same date are never skipped across pages.
 
 **Example Response (`200 OK`):**
 ```json
@@ -389,14 +391,14 @@ Bulk-insert multiple visits in a single D1 `db.batch()` call. Automatically asso
 ---
 
 ### 9. `PATCH /api/visits/:id` *(or `PATCH /api/visits`)*
-Edit an existing visit by ID (passed in the URL path `/api/visits/1` or in the JSON body `{"id": 1, ...}`). Only fields included in the body are updated, and `distance_km` is automatically recalculated if `iata_code` or `origin_iata` changes.
+Edit an existing visit by ID (passed in the URL path `/api/visits/1` or in the JSON body `{"id": 1, ...}`). Restricted to the visit's owner or an administrator. Only fields included in the body are updated, and `distance_km` is automatically recalculated if `iata_code` or `origin_iata` changes.
 
 ---
 
 ### 10. `DELETE /api/visits/:id` *(or `DELETE /api/visits`)*
-Delete a visit by ID (passed in the URL path `/api/visits/1` or in the JSON body `{"id": 1}`).
+Delete a visit by ID (passed in the URL path `/api/visits/1` or in the JSON body `{"id": 1}`). Restricted to the visit's owner or an administrator.
 
 ---
 
-### 11. `POST /api/airports`
-Add or upsert a single airport object or an array of airports (`{ "airports": [...] }`) into the `airports` reference table using `db.batch()`.
+### 11. `POST /api/airports` *(Admin Only)*
+Add or upsert a single airport object or an array of airports (`{ "airports": [...] }`, up to 100 per batch) into the `airports` reference table using `db.batch()`.

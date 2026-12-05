@@ -8,22 +8,21 @@
     "db:migrate:remote": "wrangler d1 migrations apply airport-db --remote",
     "deploy": "wrangler deploy",
     "dev": "wrangler dev",
-    "lint": "eslint src/**/*",
-    "lint:fix": "eslint src/**/* --fix",
-    "lint:summary": "eslint src/**/* --format summary",
+    "lint": "eslint src/**/* test/**/*",
+    "lint:fix": "eslint src/**/* test/**/* --fix",
+    "lint:summary": "eslint src/**/* test/**/* --format summary",
     "preview": "wrangler preview",
     "start": "wrangler dev",
     "test": "vitest",
+    "test:ci": "vitest run --reporter=dot",
     "test:coverage": "vitest run --coverage"
-  },
-  "dependencies": {
-    "vite": "^8.4.1"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.10.2",
     "@vitest/coverage-v8": "5.1.2",
     "eslint": "^10.16.0",
     "eslint-formatter-summary": "^2.0.2",
+    "vite": "^8.4.1",
     "vitest": "^5.1.2",
     "wrangler": "^4.170.0"
   },

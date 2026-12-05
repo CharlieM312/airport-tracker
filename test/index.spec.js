@@ -92,14 +92,49 @@ function p1363ToDerSignature(p1363Bytes) {
 	return der;
 }
 
-function createFakeJwt(claims) {
+async function generateOidcSigningSetup(kid = "test-oidc-key-1") {
+	const keyPair = await crypto.subtle.generateKey(
+		{ name: "ECDSA", namedCurve: "P-256" },
+		true,
+		["sign", "verify"]
+	);
+	const publicJwk = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
+	publicJwk.kid = kid;
+	publicJwk.alg = "ES256";
+	publicJwk.use = "sig";
+	return {
+		privateKey: keyPair.privateKey,
+		jwks: { keys: [publicJwk] },
+		kid,
+	};
+}
+
+async function signOidcJwt(claims, privateKey, kid = "test-oidc-key-1") {
 	const header = bytesToBase64Url(
-		new TextEncoder().encode(JSON.stringify({ alg: "RS256", typ: "JWT" }))
+		new TextEncoder().encode(JSON.stringify({ alg: "ES256", typ: "JWT", kid }))
 	);
 	const payload = bytesToBase64Url(
 		new TextEncoder().encode(JSON.stringify(claims))
 	);
-	return `${header}.${payload}.signature`;
+	const signingInput = new TextEncoder().encode(`${header}.${payload}`);
+	const sigBuffer = await crypto.subtle.sign(
+		{ name: "ECDSA", hash: "SHA-256" },
+		privateKey,
+		signingInput
+	);
+	const sig = bytesToBase64Url(new Uint8Array(sigBuffer));
+	return `${header}.${payload}.${sig}`;
+}
+
+async function buildAuthenticatorData(rpId, signCount = 1, userPresent = true) {
+	const rpIdHash = new Uint8Array(
+		await crypto.subtle.digest("SHA-256", new TextEncoder().encode(rpId))
+	);
+	const authData = new Uint8Array(37);
+	authData.set(rpIdHash, 0);
+	authData[32] = userPresent ? 0x01 : 0x00;
+	new DataView(authData.buffer).setUint32(33, signCount, false);
+	return authData;
 }
 
 async function initDatabase() {
@@ -119,6 +154,63 @@ async function initDatabase() {
 				failed_login_attempts INTEGER NOT NULL DEFAULT 0,
 				locked_until INTEGER,
 				created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+			)`
+		),
+		env.DB.prepare(
+			`CREATE TABLE IF NOT EXISTS user_sessions (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE ON UPDATE CASCADE,
+				token TEXT NOT NULL UNIQUE,
+				user_agent TEXT,
+				ip_address TEXT,
+				created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+				last_used_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+				expires_at INTEGER NOT NULL
+			)`
+		),
+		env.DB.prepare(
+			`CREATE TABLE IF NOT EXISTS user_api_keys (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE ON UPDATE CASCADE,
+				label TEXT NOT NULL,
+				key_prefix TEXT NOT NULL,
+				key_hash TEXT NOT NULL UNIQUE,
+				scopes TEXT NOT NULL DEFAULT 'visits:write,account:read',
+				created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+				last_used_at DATETIME,
+				expires_at INTEGER
+			)`
+		),
+		env.DB.prepare(
+			`CREATE TABLE IF NOT EXISTS user_passkeys (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE ON UPDATE CASCADE,
+				credential_id TEXT NOT NULL UNIQUE,
+				public_key TEXT NOT NULL,
+				label TEXT,
+				sign_count INTEGER NOT NULL DEFAULT 0,
+				created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+			)`
+		),
+		env.DB.prepare(
+			`CREATE TABLE IF NOT EXISTS user_oauth_accounts (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE ON UPDATE CASCADE,
+				provider TEXT NOT NULL,
+				provider_user_id TEXT NOT NULL,
+				email TEXT,
+				display_name TEXT,
+				created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+				UNIQUE(provider, provider_user_id)
+			)`
+		),
+		env.DB.prepare(
+			`CREATE TABLE IF NOT EXISTS oauth_states (
+				state TEXT PRIMARY KEY,
+				provider TEXT NOT NULL,
+				redirect_uri TEXT,
+				link_username TEXT,
+				created_at INTEGER NOT NULL
 			)`
 		),
 		env.DB.prepare(
@@ -145,6 +237,15 @@ async function initDatabase() {
 				distance_km REAL,
 				created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 			)`
+		),
+		env.DB.prepare(
+			`CREATE INDEX IF NOT EXISTS idx_airports_lat_lon ON airports (latitude, longitude)`
+		),
+		env.DB.prepare(
+			`CREATE INDEX IF NOT EXISTS idx_visits_date_id ON airport_visits (visit_date DESC, id DESC)`
+		),
+		env.DB.prepare(
+			`CREATE INDEX IF NOT EXISTS idx_visits_user_date_id ON airport_visits (username, visit_date DESC, id DESC)`
 		),
 	]);
 }
@@ -525,16 +626,63 @@ describe("airport tracker worker", () => {
 		const publicKeyBase64Url = bytesToBase64Url(new Uint8Array(spkiBuffer));
 		const credentialId = "test-yubikey-cred-1";
 
+		const regClientData = bytesToBase64Url(
+			new TextEncoder().encode(
+				JSON.stringify({
+					type: "webauthn.create",
+					challenge: regOpts.challenge,
+					origin: "https://charlie-meader.com",
+				})
+			)
+		);
+		const regAuthData = await buildAuthenticatorData("charlie-meader.com", 1, true);
+
 		const regVerifyRes = await SELF.fetch("http://example.com/api/webauthn/register-verify", {
 			method: "POST",
-			headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: `Bearer ${token}`,
+				Origin: "https://charlie-meader.com",
+			},
 			body: JSON.stringify({
 				credential_id: credentialId,
 				public_key: publicKeyBase64Url,
+				client_data_json: regClientData,
+				authenticator_data: bytesToBase64Url(regAuthData),
 				label: "YubiKey 5C NFC",
 			}),
 		});
 		expect(regVerifyRes.status).toBe(200);
+
+		// Duplicate credential_id registration is rejected with 409 instead of overwriting key
+		const regOptsDup = await (
+			await SELF.fetch("http://example.com/api/webauthn/register-options", {
+				method: "POST",
+				headers: { Authorization: `Bearer ${token}`, Origin: "https://charlie-meader.com" },
+			})
+		).json();
+		const dupCredRes = await SELF.fetch("http://example.com/api/webauthn/register-verify", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: `Bearer ${token}`,
+				Origin: "https://charlie-meader.com",
+			},
+			body: JSON.stringify({
+				credential_id: credentialId,
+				public_key: publicKeyBase64Url,
+				client_data_json: bytesToBase64Url(
+					new TextEncoder().encode(
+						JSON.stringify({
+							type: "webauthn.create",
+							challenge: regOptsDup.challenge,
+							origin: "https://charlie-meader.com",
+						})
+					)
+				),
+			}),
+		});
+		expect(dupCredRes.status).toBe(409);
 
 		// Edit passkey label
 		const editKeyRes = await SELF.fetch("http://example.com/api/webauthn/edit-options", {
@@ -547,13 +695,13 @@ describe("airport tracker worker", () => {
 		// WebAuthn login flow: get challenge -> sign with ECDSA P-256 -> verify
 		const loginOptsRes = await SELF.fetch("http://example.com/api/webauthn/login-options", {
 			method: "POST",
-			headers: { "Content-Type": "application/json" },
+			headers: { "Content-Type": "application/json", Origin: "https://charlie-meader.com" },
 			body: JSON.stringify({ username: "CharlieM312" }),
 		});
 		expect(loginOptsRes.status).toBe(200);
 		const loginOpts = await loginOptsRes.json();
 
-		const authDataBytes = new Uint8Array(37);
+		const authDataBytes = await buildAuthenticatorData("charlie-meader.com", 2, true);
 		const clientDataBytes = new TextEncoder().encode(
 			JSON.stringify({
 				type: "webauthn.get",
@@ -579,7 +727,7 @@ describe("airport tracker worker", () => {
 
 		const webauthnVerifyRes = await SELF.fetch("http://example.com/api/webauthn/login-verify", {
 			method: "POST",
-			headers: { "Content-Type": "application/json" },
+			headers: { "Content-Type": "application/json", Origin: "https://charlie-meader.com" },
 			body: JSON.stringify({
 				username: "CharlieM312",
 				credential_id: credentialId,
@@ -591,6 +739,48 @@ describe("airport tracker worker", () => {
 		expect(webauthnVerifyRes.status).toBe(200);
 		const webauthnLoginData = await webauthnVerifyRes.json();
 		expect(webauthnLoginData.token).toBeTruthy();
+
+		// Replayed / cloned signCount (<= 2) is rejected with 401
+		const replayOpts = await (
+			await SELF.fetch("http://example.com/api/webauthn/login-options", {
+				method: "POST",
+				headers: { "Content-Type": "application/json", Origin: "https://charlie-meader.com" },
+				body: JSON.stringify({ username: "CharlieM312" }),
+			})
+		).json();
+		const staleCountAuthData = await buildAuthenticatorData("charlie-meader.com", 2, true);
+		const staleClientData = new TextEncoder().encode(
+			JSON.stringify({
+				type: "webauthn.get",
+				challenge: replayOpts.challenge,
+				origin: "https://charlie-meader.com",
+			})
+		);
+		const staleHash = new Uint8Array(await crypto.subtle.digest("SHA-256", staleClientData));
+		const staleSigned = new Uint8Array(staleCountAuthData.length + staleHash.length);
+		staleSigned.set(staleCountAuthData, 0);
+		staleSigned.set(staleHash, staleCountAuthData.length);
+		const staleSig = p1363ToDerSignature(
+			new Uint8Array(
+				await crypto.subtle.sign(
+					{ name: "ECDSA", hash: "SHA-256" },
+					keyPair.privateKey,
+					staleSigned
+				)
+			)
+		);
+		const clonedKeyRes = await SELF.fetch("http://example.com/api/webauthn/login-verify", {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Origin: "https://charlie-meader.com" },
+			body: JSON.stringify({
+				username: "CharlieM312",
+				credential_id: credentialId,
+				authenticator_data: bytesToBase64Url(staleCountAuthData),
+				client_data_json: bytesToBase64Url(staleClientData),
+				signature: bytesToBase64Url(staleSig),
+			}),
+		});
+		expect(clonedKeyRes.status).toBe(401);
 
 		// 4. Disable TOTP and WebAuthn
 		const delTotp = await SELF.fetch("http://example.com/api/2fa/totp", {
@@ -609,13 +799,24 @@ describe("airport tracker worker", () => {
 		expect(delWebauthn.status).toBe(200);
 	});
 
-	it("handles OAuth state generation, OIDC id_token login, pending queue, and account linking/unlinking", async () => {
+	it("handles OAuth state generation, cryptographic OIDC id_token verification, pending queue, and account linking/unlinking", async () => {
+		await env.DB.prepare("DELETE FROM user_oauth_accounts").run();
+		await env.DB.prepare("DELETE FROM oauth_states").run();
 		await env.DB.prepare("DELETE FROM users").run();
 		await env.DB.prepare(
 			"INSERT INTO users (username, password, role, status) VALUES ('CharlieM312', 'adminPass123', 'admin', 'approved')"
 		).run();
 
-		const adminLogin = await SELF.fetch("http://example.com/api/login", {
+		const oidc = await generateOidcSigningSetup();
+		const testEnv = { ...env, OIDC_TEST_JWKS: oidc.jwks };
+		const fetchWithOidcEnv = async (url, init) => {
+			const ctx = createExecutionContext();
+			const res = await worker.fetch(new Request(url, init), testEnv, ctx);
+			await waitOnExecutionContext(ctx);
+			return res;
+		};
+
+		const adminLogin = await fetchWithOidcEnv("http://example.com/api/login", {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({ username: "CharlieM312", password: "adminPass123" }),
@@ -623,71 +824,143 @@ describe("airport tracker worker", () => {
 		const { token: adminToken } = await adminLogin.json();
 
 		// 1. Get OAuth providers & CSRF state
-		const optsRes = await SELF.fetch("http://example.com/api/oauth/providers?provider=google");
+		const optsRes = await fetchWithOidcEnv(
+			"http://example.com/api/oauth/providers?provider=google"
+		);
 		expect(optsRes.status).toBe(200);
 		const optsData = await optsRes.json();
 		expect(optsData.state).toBeTruthy();
 
-		// 2. New Google user signs in with an OIDC id_token -> creates 'pending' user (202)
-		const googleIdToken = createFakeJwt({
-			iss: "https://accounts.google.com",
-			sub: "google-uid-999",
-			email: "traveler@gmail.com",
-			name: "Global Traveler",
-			exp: Math.floor(Date.now() / 1000) + 3600,
+		// Reject unverified client-supplied provider_user_id/email spoofing (400)
+		const spoofState = (
+			await (await fetchWithOidcEnv("http://example.com/api/oauth/providers?provider=github")).json()
+		).state;
+		const spoofRes = await fetchWithOidcEnv("http://example.com/api/oauth/login", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				provider: "github",
+				state: spoofState,
+				provider_user_id: "12345",
+				email: "admin@example.com",
+			}),
 		});
+		expect(spoofRes.status).toBe(400);
 
-		const oauthLoginRes = await SELF.fetch("http://example.com/api/oauth/login", {
+		// Reject tampered/unsigned JWT signature (401)
+		const tamperedState = (
+			await (await fetchWithOidcEnv("http://example.com/api/oauth/providers?provider=google")).json()
+		).state;
+		const validGoogleIdToken = await signOidcJwt(
+			{
+				iss: "https://accounts.google.com",
+				aud: env.GOOGLE_CLIENT_ID,
+				sub: "google-uid-999",
+				email: "traveler@gmail.com",
+				name: "Global Traveler",
+				exp: Math.floor(Date.now() / 1000) + 3600,
+			},
+			oidc.privateKey,
+			oidc.kid
+		);
+		const tamperedJwt = `${validGoogleIdToken.slice(0, -4)}AAAA`;
+		const tamperedRes = await fetchWithOidcEnv("http://example.com/api/oauth/login", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				provider: "google",
+				state: tamperedState,
+				id_token: tamperedJwt,
+			}),
+		});
+		expect(tamperedRes.status).toBe(401);
+
+		// 2. New Google user signs in with a cryptographically signed OIDC id_token -> creates 'pending' user (202)
+		const oauthLoginRes = await fetchWithOidcEnv("http://example.com/api/oauth/login", {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({
 				provider: "google",
 				state: optsData.state,
-				id_token: googleIdToken,
+				id_token: validGoogleIdToken,
 			}),
 		});
 		expect(oauthLoginRes.status).toBe(202);
 		const oauthPending = await oauthLoginRes.json();
 		expect(oauthPending.pending_approval).toBe(true);
 
+		// Replaying consumed CSRF state fails (401)
+		const replayStateRes = await fetchWithOidcEnv("http://example.com/api/oauth/login", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				provider: "google",
+				state: optsData.state,
+				id_token: validGoogleIdToken,
+			}),
+		});
+		expect(replayStateRes.status).toBe(401);
+
 		// Admin approves the new OAuth user
-		await SELF.fetch(`http://example.com/api/admin/users/${oauthPending.username}`, {
+		await fetchWithOidcEnv(`http://example.com/api/admin/users/${oauthPending.username}`, {
 			method: "PATCH",
 			headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
 			body: JSON.stringify({ status: "approved" }),
 		});
 
-		// Subsequent OAuth login now issues a session token (200)
-		const approvedOAuthLogin = await SELF.fetch("http://example.com/api/oauth/login", {
+		// Subsequent OAuth login with fresh CSRF state issues a session token (200)
+		const secondState = (
+			await (await fetchWithOidcEnv("http://example.com/api/oauth/providers?provider=google")).json()
+		).state;
+		const approvedOAuthLogin = await fetchWithOidcEnv("http://example.com/api/oauth/login", {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({
 				provider: "google",
-				id_token: googleIdToken,
+				state: secondState,
+				id_token: validGoogleIdToken,
 			}),
 		});
 		expect(approvedOAuthLogin.status).toBe(200);
 		const approvedOAuthData = await approvedOAuthLogin.json();
 		expect(approvedOAuthData.token).toBeTruthy();
 
-		// 3. Link & unlink a Microsoft account on the admin user
-		const linkRes = await SELF.fetch("http://example.com/api/oauth/link", {
+		// 3. Link & unlink a verified Microsoft OIDC account on the admin user
+		const linkState = (
+			await (await fetchWithOidcEnv("http://example.com/api/oauth/providers?provider=microsoft")).json()
+		).state;
+		const msIdToken = await signOidcJwt(
+			{
+				iss: "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0",
+				aud: env.MICROSOFT_CLIENT_ID,
+				sub: "ms-oid-777",
+				email: "charlie@outlook.com",
+				name: "Charlie Outlook",
+				exp: Math.floor(Date.now() / 1000) + 3600,
+			},
+			oidc.privateKey,
+			oidc.kid
+		);
+		const linkRes = await fetchWithOidcEnv("http://example.com/api/oauth/link", {
 			method: "POST",
 			headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
 			body: JSON.stringify({
 				provider: "microsoft",
-				provider_user_id: "charlie@outlook.com",
-				display_name: "Charlie Outlook",
+				state: linkState,
+				id_token: msIdToken,
 			}),
 		});
 		expect(linkRes.status).toBe(200);
 		const linkData = await linkRes.json();
 		expect(linkData.oauth_accounts.some((a) => a.provider === "microsoft")).toBe(true);
 
-		const unlinkRes = await SELF.fetch("http://example.com/api/oauth/link?provider=microsoft", {
-			method: "DELETE",
-			headers: { Authorization: `Bearer ${adminToken}` },
-		});
+		const unlinkRes = await fetchWithOidcEnv(
+			"http://example.com/api/oauth/link?provider=microsoft",
+			{
+				method: "DELETE",
+				headers: { Authorization: `Bearer ${adminToken}` },
+			}
+		);
 		expect(unlinkRes.status).toBe(200);
 	});
 
@@ -816,5 +1089,239 @@ describe("airport tracker worker", () => {
 			headers: { Authorization: `Bearer ${token}` },
 		});
 		expect(delVisitRes.status).toBe(200);
+	});
+
+	it("enforces visit ownership (IDOR prevention), admin-only airport upserts, and least-privilege API key scopes", async () => {
+		await env.DB.prepare("DELETE FROM airport_visits").run();
+		await env.DB.prepare("DELETE FROM airports").run();
+		await env.DB.prepare("DELETE FROM user_api_keys").run();
+		await env.DB.prepare("DELETE FROM users").run();
+
+		await env.DB.batch([
+			env.DB.prepare(
+				"INSERT INTO users (username, password, role, status) VALUES ('CharlieM312', 'adminPass123', 'admin', 'approved')"
+			),
+			env.DB.prepare(
+				"INSERT INTO users (username, password, role, status) VALUES ('alice', 'alicePass123', 'user', 'approved')"
+			),
+			env.DB.prepare(
+				"INSERT INTO users (username, password, role, status) VALUES ('bob', 'bobPass123', 'user', 'approved')"
+			),
+			env.DB.prepare(
+				"INSERT INTO airports (iata_code, name, city, country, latitude, longitude) VALUES ('LHR', 'London Heathrow', 'London', 'UK', 51.47, -0.4543)"
+			),
+			env.DB.prepare(
+				"INSERT INTO airports (iata_code, name, city, country, latitude, longitude) VALUES ('JFK', 'JFK International', 'New York', 'USA', 40.6413, -73.7781)"
+			),
+		]);
+
+		const aliceLogin = await (
+			await SELF.fetch("http://example.com/api/login", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ username: "alice", password: "alicePass123" }),
+			})
+		).json();
+		const bobLogin = await (
+			await SELF.fetch("http://example.com/api/login", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ username: "bob", password: "bobPass123" }),
+			})
+		).json();
+		const adminLogin = await (
+			await SELF.fetch("http://example.com/api/login", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ username: "CharlieM312", password: "adminPass123" }),
+			})
+		).json();
+
+		// Non-admin user cannot overwrite global airports table (403)
+		const nonAdminAirportRes = await SELF.fetch("http://example.com/api/airports", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: `Bearer ${aliceLogin.token}`,
+			},
+			body: JSON.stringify({
+				iata_code: "LHR",
+				name: "Tampered Name",
+				latitude: 0,
+				longitude: 0,
+			}),
+		});
+		expect(nonAdminAirportRes.status).toBe(403);
+
+		// Alice logs a visit
+		const aliceVisit = await (
+			await SELF.fetch("http://example.com/api/visits", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: `Bearer ${aliceLogin.token}`,
+				},
+				body: JSON.stringify({ iata_code: "LHR", visit_date: "2026-06-01", notes: "Alice trip" }),
+			})
+		).json();
+		expect(aliceVisit.id).toBeTruthy();
+
+		// Bob cannot PATCH or DELETE Alice's visit (403 Forbidden)
+		const bobPatchAlice = await SELF.fetch(`http://example.com/api/visits/${aliceVisit.id}`, {
+			method: "PATCH",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: `Bearer ${bobLogin.token}`,
+			},
+			body: JSON.stringify({ notes: "Hijacked by Bob" }),
+		});
+		expect(bobPatchAlice.status).toBe(403);
+
+		const bobDeleteAlice = await SELF.fetch(`http://example.com/api/visits/${aliceVisit.id}`, {
+			method: "DELETE",
+			headers: { Authorization: `Bearer ${bobLogin.token}` },
+		});
+		expect(bobDeleteAlice.status).toBe(403);
+
+		// Default Personal Access Token (`atk_...`) has `visits:write` + `account:read`, NOT `account:write` or `admin`
+		const adminKeyCreate = await (
+			await SELF.fetch("http://example.com/api/api-keys", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: `Bearer ${adminLogin.token}`,
+				},
+				body: JSON.stringify({ label: "Shortcut Key" }),
+			})
+		).json();
+		const defaultAtk = adminKeyCreate.api_key;
+		expect(adminKeyCreate.key.scopes).toEqual(["visits:write", "account:read"]);
+
+		// Default `atk_...` CANNOT change password, disable 2FA, mint API keys, or access /api/admin/users (403)
+		const atkPwRes = await SELF.fetch("http://example.com/api/user/password", {
+			method: "PATCH",
+			headers: { "Content-Type": "application/json", Authorization: `Bearer ${defaultAtk}` },
+			body: JSON.stringify({ current_password: "adminPass123", new_password: "NewPassword123!" }),
+		});
+		expect(atkPwRes.status).toBe(403);
+
+		const atk2faRes = await SELF.fetch("http://example.com/api/2fa", {
+			method: "DELETE",
+			headers: { Authorization: `Bearer ${defaultAtk}` },
+		});
+		expect(atk2faRes.status).toBe(403);
+
+		const atkAdminRes = await SELF.fetch("http://example.com/api/admin/users", {
+			headers: { Authorization: `Bearer ${defaultAtk}` },
+		});
+		expect(atkAdminRes.status).toBe(403);
+
+		// Default `atk_...` CAN log visits via POST /api/visits
+		const atkVisitRes = await SELF.fetch("http://example.com/api/visits", {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Authorization: `Bearer ${defaultAtk}` },
+			body: JSON.stringify({ iata_code: "JFK", visit_date: "2026-06-02" }),
+		});
+		expect(atkVisitRes.status).toBe(200);
+	});
+
+	it("supports keyset cursor pagination on same-day flights, validates inputs, handles malformed JSON as 400, and returns 404 on unknown routes", async () => {
+		await env.DB.prepare("DELETE FROM airport_visits").run();
+		await env.DB.prepare("DELETE FROM airports").run();
+		await env.DB.prepare("DELETE FROM users").run();
+
+		await env.DB.batch([
+			env.DB.prepare(
+				"INSERT INTO users (username, password, role, status) VALUES ('CharlieM312', 'pass12345', 'admin', 'approved')"
+			),
+			env.DB.prepare(
+				"INSERT INTO airports (iata_code, name, city, country, latitude, longitude) VALUES ('LHR', 'Heathrow', 'London', 'UK', 51.47, -0.4543)"
+			),
+			env.DB.prepare(
+				"INSERT INTO airports (iata_code, name, city, country, latitude, longitude) VALUES ('AMS', 'Schiphol', 'Amsterdam', 'NL', 52.3086, 4.7639)"
+			),
+			env.DB.prepare(
+				"INSERT INTO airports (iata_code, name, city, country, latitude, longitude) VALUES ('FRA', 'Frankfurt', 'Frankfurt', 'DE', 50.0333, 8.5706)"
+			),
+		]);
+
+		const { token } = await (
+			await SELF.fetch("http://example.com/api/login", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ username: "CharlieM312", password: "pass12345" }),
+			})
+		).json();
+
+		// Log 3 connecting flights on the EXACT SAME DATE (2026-08-10)
+		await SELF.fetch("http://example.com/api/visits/batch", {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+			body: JSON.stringify({
+				visits: [
+					{ iata_code: "LHR", visit_date: "2026-08-10", notes: "Leg 1" },
+					{ iata_code: "AMS", visit_date: "2026-08-10", notes: "Leg 2" },
+					{ iata_code: "FRA", visit_date: "2026-08-10", notes: "Leg 3" },
+				],
+			}),
+		});
+
+		// Page 1 (limit=2) returns 2 rows + x-next-cursor (`2026-08-10:<id>`)
+		const page1Res = await SELF.fetch(
+			"http://example.com/api/visits?username=CharlieM312&limit=2"
+		);
+		expect(page1Res.status).toBe(200);
+		const page1 = await page1Res.json();
+		expect(page1.length).toBe(2);
+		const nextCursor = page1Res.headers.get("x-next-cursor");
+		expect(nextCursor).toMatch(/^2026-08-10:\d+$/);
+
+		// Page 2 using compound cursor returns the remaining 1 flight from the same date!
+		const page2Res = await SELF.fetch(
+			`http://example.com/api/visits?username=CharlieM312&limit=2&before=${encodeURIComponent(nextCursor)}`
+		);
+		expect(page2Res.status).toBe(200);
+		const page2 = await page2Res.json();
+		expect(page2.length).toBe(1);
+		expect(page2[0].id).not.toBe(page1[0].id);
+		expect(page2[0].id).not.toBe(page1[1].id);
+
+		// Deleting a visit immediately invalidates parameterized `?username=...&limit=2` edge cache
+		await SELF.fetch(`http://example.com/api/visits/${page1[0].id}`, {
+			method: "DELETE",
+			headers: { Authorization: `Bearer ${token}` },
+		});
+		const afterDeleteRes = await SELF.fetch(
+			"http://example.com/api/visits?username=CharlieM312&limit=2"
+		);
+		const afterDeleteRows = await afterDeleteRes.json();
+		expect(afterDeleteRows.some((r) => r.id === page1[0].id)).toBe(false);
+
+		// Health endpoint returns 200 JSON; unknown /api/* endpoint returns 404 JSON
+		const healthRes = await SELF.fetch("http://example.com/api/health");
+		expect(healthRes.status).toBe(200);
+		expect((await healthRes.json()).status).toBe("ok");
+
+		const unknownRoute = await SELF.fetch("http://example.com/api/does-not-exist");
+		expect(unknownRoute.status).toBe(404);
+
+		// Malformed JSON returns 400 (not 500)
+		const badJsonRes = await SELF.fetch("http://example.com/api/login", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: "{ invalid json",
+		});
+		expect(badJsonRes.status).toBe(400);
+
+		// Input validation: invalid calendar date (Feb 30) and out-of-bounds GPS coordinates return 400
+		const badDateRes = await SELF.fetch("http://example.com/api/visits", {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+			body: JSON.stringify({ iata_code: "LHR", visit_date: "2026-02-30" }),
+		});
+		expect(badDateRes.status).toBe(400);
+
+		const badCoordsRes = await SELF.fetch("http://example.com/api/airports?lat=99&lon=200");
+		expect(badCoordsRes.status).toBe(400);
 	});
 });

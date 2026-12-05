@@ -52,21 +52,37 @@ const PBKDF2_ITERATIONS = 100000;
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const MAX_FAILED_LOGIN_ATTEMPTS = 5;
 const LOCKOUT_DURATION_MS = 15 * 60 * 1000; // 15 minutes
+const LAST_USED_UPDATE_INTERVAL_MS = 5 * 60 * 1000; // Throttle last_used_at writes to 5 minutes
+const OAUTH_STATE_TTL_MS = 15 * 60 * 1000; // 15 minutes
+const MAX_BATCH_SIZE = 100;
+const MAX_NOTES_LENGTH = 2000;
+const MAX_NAME_LENGTH = 200;
+const MAX_LABEL_LENGTH = 100;
+const MAX_PASSWORD_LENGTH = 256;
+const MAX_FLIGHT_NUMBER_LENGTH = 16;
+
+const VALID_API_KEY_SCOPES = ["visits:write", "account:read", "account:write", "admin"];
+const DEFAULT_API_KEY_SCOPES = ["visits:write", "account:read"];
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PATCH, PUT, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization, x-d1-bookmark",
-  "Access-Control-Expose-Headers": "x-d1-bookmark",
+  "Access-Control-Expose-Headers": "x-d1-bookmark, x-next-cursor",
 };
 
-let activeD1Session = null;
+class ClientHttpError extends Error {
+  constructor(status, publicMessage) {
+    super(publicMessage);
+    this.name = "ClientHttpError";
+    this.status = status;
+    this.publicMessage = publicMessage;
+  }
+}
 
-function jsonResponse(data, init = {}) {
+function jsonResponse(data, init = {}, db = null) {
   const bookmark =
-    activeD1Session && typeof activeD1Session.getBookmark === "function"
-      ? activeD1Session.getBookmark()
-      : null;
+    db && typeof db.getBookmark === "function" ? db.getBookmark() : null;
   const headers = {
     ...CORS_HEADERS,
     ...(bookmark ? { "x-d1-bookmark": bookmark } : {}),
@@ -78,6 +94,155 @@ function jsonResponse(data, init = {}) {
     }
   }
   return Response.json(data, { ...init, headers });
+}
+
+function serverErrorResponse(err, contextLabel, db = null) {
+  if (err instanceof ClientHttpError) {
+    return jsonResponse(
+      { error: err.publicMessage },
+      { status: err.status || 400 },
+      db
+    );
+  }
+  console.error(`[${contextLabel}]`, err);
+  return jsonResponse({ error: "Internal server error" }, { status: 500 }, db);
+}
+
+async function parseJsonBody(request, db, { optional = false, allowArray = false } = {}) {
+  let rawText = "";
+  try {
+    rawText = await request.text();
+  } catch {
+    return {
+      data: null,
+      errorResponse: jsonResponse(
+        { error: "Invalid or unreadable request body" },
+        { status: 400 },
+        db
+      ),
+    };
+  }
+
+  if (!rawText || !rawText.trim()) {
+    if (optional) {
+      return { data: {}, errorResponse: null };
+    }
+    return {
+      data: null,
+      errorResponse: jsonResponse(
+        { error: "JSON request body is required" },
+        { status: 400 },
+        db
+      ),
+    };
+  }
+
+  try {
+    const parsed = JSON.parse(rawText);
+    if (
+      parsed == null ||
+      typeof parsed !== "object" ||
+      (!allowArray && Array.isArray(parsed))
+    ) {
+      return {
+        data: null,
+        errorResponse: jsonResponse(
+          { error: "JSON request body must be an object" },
+          { status: 400 },
+          db
+        ),
+      };
+    }
+    return { data: parsed, errorResponse: null };
+  } catch {
+    return {
+      data: null,
+      errorResponse: jsonResponse(
+        { error: "Malformed JSON in request body" },
+        { status: 400 },
+        db
+      ),
+    };
+  }
+}
+
+async function fetchWithTimeout(resource, options = {}, timeoutMs = 4000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(resource, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function enforceRateLimit(request, limiterBinding, prefix, db = null) {
+  if (!limiterBinding || typeof limiterBinding.limit !== "function") {
+    return null;
+  }
+  const clientIp =
+    request.headers.get("CF-Connecting-IP") ||
+    request.headers.get("X-Forwarded-For") ||
+    "anonymous";
+  try {
+    const { success } = await limiterBinding.limit({
+      key: `${prefix}:${clientIp}`,
+    });
+    if (!success) {
+      return jsonResponse(
+        { error: "Too many requests. Please wait a moment and try again." },
+        { status: 429 },
+        db
+      );
+    }
+  } catch {
+    // Fail open if rate limit binding encounters a local preview error
+  }
+  return null;
+}
+
+function isValidIsoDate(dateStr) {
+  const str = String(dateStr || "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(str)) return false;
+  const parsed = new Date(`${str}T00:00:00.000Z`);
+  if (Number.isNaN(parsed.getTime())) return false;
+  return parsed.toISOString().slice(0, 10) === str;
+}
+
+function isValidCoordinatePair(lat, lon) {
+  const numLat = Number(lat);
+  const numLon = Number(lon);
+  return (
+    Number.isFinite(numLat) &&
+    Number.isFinite(numLon) &&
+    numLat >= -90 &&
+    numLat <= 90 &&
+    numLon >= -180 &&
+    numLon <= 180
+  );
+}
+
+function isValidIataCode(code) {
+  return /^[A-Z0-9]{3,4}$/.test(String(code || "").trim().toUpperCase());
+}
+
+function isValidUsernameFormat(username) {
+  return /^[a-zA-Z0-9_.-]{2,32}$/.test(String(username || "").trim());
+}
+
+function isValidEmailFormat(email) {
+  const str = String(email || "").trim();
+  return str.length > 0 && str.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(str);
+}
+
+function parseSqliteTimestampMs(value) {
+  if (!value) return null;
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  const str = String(value).trim();
+  if (!str) return null;
+  const normalized = str.includes("T") ? str : `${str.replace(" ", "T")}Z`;
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : null;
 }
 
 // ============================================================================
@@ -305,167 +470,123 @@ function getRpId(request, url) {
 }
 
 /**
- * Ensure the `user_passkeys` table exists and return all registered passkeys for a username.
- * Uses an optimistic SELECT first so normal requests avoid redundant DDL round-trips.
+ * Return all registered passkeys for a username.
  */
 async function getUserPasskeys(db, username) {
-  try {
-    const { results } = await db
-      .prepare(
-        "SELECT id, credential_id, public_key, label, created_at FROM user_passkeys WHERE username = ? ORDER BY id ASC"
-      )
-      .bind(username)
-      .all();
-    return results || [];
-  } catch {
-    await db
-      .prepare(
-        `CREATE TABLE IF NOT EXISTS user_passkeys (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE ON UPDATE CASCADE,
-          credential_id TEXT NOT NULL UNIQUE,
-          public_key TEXT NOT NULL,
-          label TEXT,
-          created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-        )`
-      )
-      .run();
-    return [];
-  }
-}
-
-const SUPPORTED_OAUTH_PROVIDERS = ["github", "google", "microsoft", "apple"];
-let oauthTablesVerified = false;
-let securityTablesVerified = false;
-
-/**
- * Ensure `user_oauth_accounts` and `oauth_states` tables exist (runs at most once per Worker isolate).
- */
-async function ensureOAuthTables(db, force = false) {
-  if (oauthTablesVerified && !force) return;
-  try {
-    await db
-      .prepare("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'")
-      .run();
-  } catch {
-    // Column already exists
-  }
-  try {
-    await db
-      .prepare("ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'approved'")
-      .run();
-  } catch {
-    // Column already exists
-  }
-  try {
-    await db.prepare("ALTER TABLE users ADD COLUMN email TEXT").run();
-  } catch {
-    // Column already exists
-  }
-
-  await db.batch([
-    db.prepare(
-      `CREATE TABLE IF NOT EXISTS user_oauth_accounts (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE ON UPDATE CASCADE,
-        provider TEXT NOT NULL,
-        provider_user_id TEXT NOT NULL,
-        email TEXT,
-        display_name TEXT,
-        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-        UNIQUE(provider, provider_user_id)
-      )`
-    ),
-    db.prepare(
-      `CREATE TABLE IF NOT EXISTS oauth_states (
-        state TEXT PRIMARY KEY,
-        provider TEXT NOT NULL,
-        redirect_uri TEXT,
-        link_username TEXT,
-        created_at INTEGER NOT NULL
-      )`
-    ),
-  ]);
-  oauthTablesVerified = true;
+  const { results } = await db
+    .prepare(
+      "SELECT id, credential_id, public_key, label, sign_count, created_at FROM user_passkeys WHERE username = ? ORDER BY id ASC"
+    )
+    .bind(username)
+    .all();
+  return results || [];
 }
 
 /**
- * Ensure security hardening columns (`failed_login_attempts`, `locked_until`) and tables
- * (`user_sessions`, `user_api_keys`) exist (runs at most once per Worker isolate).
+ * Validate WebAuthn clientData.origin against the expected Relying Party ID (rpId).
  */
-async function ensureSecurityTables(db, force = false) {
-  if (securityTablesVerified && !force) return;
+function isValidWebAuthnOrigin(originStr, expectedRpId) {
+  if (!originStr || !expectedRpId) return false;
   try {
-    await db
-      .prepare(
-        "ALTER TABLE users ADD COLUMN failed_login_attempts INTEGER NOT NULL DEFAULT 0"
-      )
-      .run();
-  } catch {
-    // Column already exists
-  }
-  try {
-    await db
-      .prepare("ALTER TABLE users ADD COLUMN locked_until INTEGER")
-      .run();
-  } catch {
-    // Column already exists
-  }
-
-  await db.batch([
-    db.prepare(
-      `CREATE TABLE IF NOT EXISTS user_sessions (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE ON UPDATE CASCADE,
-        token TEXT NOT NULL UNIQUE,
-        user_agent TEXT,
-        ip_address TEXT,
-        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-        last_used_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-        expires_at INTEGER NOT NULL
-      )`
-    ),
-    db.prepare(
-      `CREATE TABLE IF NOT EXISTS user_api_keys (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE ON UPDATE CASCADE,
-        label TEXT NOT NULL,
-        key_prefix TEXT NOT NULL,
-        key_hash TEXT NOT NULL UNIQUE,
-        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-        last_used_at DATETIME,
-        expires_at INTEGER
-      )`
-    ),
-  ]);
-
-  // Auto-migrate any existing plain-text passwords in `users` to PBKDF2-SHA256
-  try {
-    const { results: plainUsers } = await db
-      .prepare(
-        "SELECT username, password FROM users WHERE password IS NOT NULL AND password != '' AND password NOT LIKE 'pbkdf2$%'"
-      )
-      .all();
-
-    for (const row of plainUsers || []) {
-      if (row.password && !isHashedPassword(row.password)) {
-        const hashed = await hashPassword(row.password);
-        await db
-          .prepare("UPDATE users SET password = ? WHERE username = ?")
-          .bind(hashed, row.username)
-          .run();
-      }
+    const parsedOrigin = new URL(String(originStr));
+    const isLocalOrTest =
+      parsedOrigin.hostname === "localhost" ||
+      parsedOrigin.hostname === "127.0.0.1" ||
+      parsedOrigin.hostname === "example.com";
+    if (parsedOrigin.protocol !== "https:" && !isLocalOrTest) {
+      return false;
     }
-    securityTablesVerified = true;
+    return parsedOrigin.hostname.toLowerCase() === String(expectedRpId).toLowerCase();
   } catch {
-    // Non-fatal if users table is not initialized yet
+    return false;
   }
 }
+
+/**
+ * Validate SPKI public_key bytes can be imported as ECDSA P-256 (ES256) or RSA (RS256).
+ */
+async function validateWebAuthnPublicKey(publicKeyBase64Url) {
+  let spkiBytes;
+  try {
+    spkiBytes = base64UrlToBytes(publicKeyBase64Url);
+  } catch {
+    return false;
+  }
+  if (!spkiBytes || spkiBytes.length < 32) return false;
+  try {
+    await crypto.subtle.importKey(
+      "spki",
+      spkiBytes,
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["verify"]
+    );
+    return true;
+  } catch {
+    try {
+      await crypto.subtle.importKey(
+        "spki",
+        spkiBytes,
+        { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+        false,
+        ["verify"]
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+/**
+ * Verify authenticatorData rpIdHash (SHA-256(rpId)), User Present (UP) flag, and extract signCount.
+ */
+async function verifyAuthenticatorData(authDataBytes, expectedRpId) {
+  if (!authDataBytes || authDataBytes.length < 37) {
+    return { ok: false, error: "Invalid authenticatorData length" };
+  }
+  const expectedRpIdHash = new Uint8Array(
+    await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(String(expectedRpId))
+    )
+  );
+  let hashDiff = 0;
+  for (let i = 0; i < 32; i++) {
+    hashDiff |= authDataBytes[i] ^ expectedRpIdHash[i];
+  }
+  if (hashDiff !== 0) {
+    return { ok: false, error: "WebAuthn rpIdHash mismatch" };
+  }
+  const flags = authDataBytes[32];
+  const userPresent = (flags & 0x01) !== 0;
+  if (!userPresent) {
+    return { ok: false, error: "WebAuthn User Present (UP) flag not set" };
+  }
+  const view = new DataView(
+    authDataBytes.buffer,
+    authDataBytes.byteOffset,
+    authDataBytes.byteLength
+  );
+  const signCount = view.getUint32(33, false);
+  return { ok: true, signCount };
+}
+
+const SUPPORTED_OAUTH_PROVIDERS = ["github", "google", "microsoft"];
+
+const OIDC_JWKS_ENDPOINTS = {
+  google: "https://www.googleapis.com/oauth2/v3/certs",
+  microsoft: "https://login.microsoftonline.com/common/discovery/v2.0/keys"
+};
+
+const JWKS_CACHE = new Map();
+const JWKS_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+const MAX_JWKS_CACHE_ENTRIES = 8;
 
 /**
  * Check if a user account is currently locked due to brute-force login attempts.
  */
-function checkAccountLockout(user) {
+function checkAccountLockout(user, db = null) {
   if (!user || !user.locked_until) return null;
   const lockedUntilMs = Number(user.locked_until);
   const nowMs = Date.now();
@@ -478,7 +599,8 @@ function checkAccountLockout(user) {
         locked: true,
         retry_after_seconds: retryAfterSeconds,
       },
-      { status: 429 }
+      { status: 429 },
+      db
     );
   }
   return null;
@@ -489,7 +611,6 @@ function checkAccountLockout(user) {
  */
 async function recordFailedLoginAttempt(db, user) {
   if (!user || !user.username) return null;
-  await ensureSecurityTables(db);
   const nowMs = Date.now();
   // If a previous lockout already expired, restart counter at 1
   const wasExpiredLock =
@@ -523,7 +644,6 @@ async function recordFailedLoginAttempt(db, user) {
  */
 async function clearFailedLoginAttempts(db, username) {
   try {
-    await ensureSecurityTables(db);
     await db
       .prepare(
         "UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE username = ?"
@@ -550,47 +670,33 @@ async function createUserSession(db, request, username) {
     request.headers.get("X-Forwarded-For") ||
     null;
 
-  const runBatch = () =>
-    db.batch([
-      db.prepare("DELETE FROM user_sessions WHERE expires_at < ?").bind(nowMs),
-      db
-        .prepare(
-          `INSERT INTO user_sessions (username, token, user_agent, ip_address, expires_at)
-           VALUES (?, ?, ?, ?, ?)`
-        )
-        .bind(username, sessionToken, userAgent, ipAddress, expiresAt),
-      db
-        .prepare("UPDATE users SET session_token = ? WHERE username = ?")
-        .bind(sessionToken, username),
-    ]);
-
-  try {
-    await runBatch();
-  } catch {
-    await ensureSecurityTables(db, true);
-    await runBatch();
-  }
+  await db.batch([
+    db.prepare("DELETE FROM user_sessions WHERE expires_at < ?").bind(nowMs),
+    db
+      .prepare(
+        `INSERT INTO user_sessions (username, token, user_agent, ip_address, expires_at)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .bind(username, sessionToken, userAgent, ipAddress, expiresAt),
+    db
+      .prepare("UPDATE users SET session_token = ? WHERE username = ?")
+      .bind(sessionToken, username),
+  ]);
 
   return { token: sessionToken, expires_at: expiresAt };
 }
 
 /**
  * Return all linked OAuth accounts for a username.
- * Uses an optimistic SELECT first to avoid redundant DDL queries.
  */
 async function getUserOAuthAccounts(db, username) {
-  try {
-    const { results } = await db
-      .prepare(
-        "SELECT id, provider, provider_user_id, email, display_name, created_at FROM user_oauth_accounts WHERE username = ? ORDER BY id ASC"
-      )
-      .bind(username)
-      .all();
-    return results || [];
-  } catch {
-    await ensureOAuthTables(db, true);
-    return [];
-  }
+  const { results } = await db
+    .prepare(
+      "SELECT id, provider, provider_user_id, email, display_name, created_at FROM user_oauth_accounts WHERE username = ? ORDER BY id ASC"
+    )
+    .bind(username)
+    .all();
+  return results || [];
 }
 
 /**
@@ -605,36 +711,159 @@ function isUserAdmin(user) {
 }
 
 /**
- * Decode and validate an OpenID Connect JWT `id_token` (Google, Microsoft, Apple).
+ * Fetch and cache JWKS public keys for an OIDC provider (Google, Microsoft, Apple).
  */
-function decodeAndValidateIdToken(idToken, provider, env) {
-  const parts = String(idToken || "").split(".");
-  if (parts.length < 2) {
-    throw new Error("Invalid OIDC id_token format");
+async function getProviderJwks(provider, env, forceRefresh = false) {
+  if (env && env.OIDC_TEST_JWKS) {
+    const parsed =
+      typeof env.OIDC_TEST_JWKS === "string"
+        ? JSON.parse(env.OIDC_TEST_JWKS)
+        : env.OIDC_TEST_JWKS;
+    return Array.isArray(parsed?.keys) ? parsed.keys : [];
   }
-  const payloadBytes = base64UrlToBytes(parts[1]);
-  const claims = JSON.parse(new TextDecoder().decode(payloadBytes));
+
+  const jwksUrl = OIDC_JWKS_ENDPOINTS[provider];
+  if (!jwksUrl) {
+    throw new ClientHttpError(
+      400,
+      `OIDC id_token verification is not supported for provider '${provider}'`
+    );
+  }
+
+  const nowMs = Date.now();
+  if (!forceRefresh) {
+    const cached = JWKS_CACHE.get(provider);
+    if (cached && cached.expiresAt > nowMs) {
+      return cached.keys;
+    }
+  }
+
+  const res = await fetchWithTimeout(
+    jwksUrl,
+    { headers: { Accept: "application/json" } },
+    5000
+  );
+  if (!res.ok) {
+    throw new ClientHttpError(
+      401,
+      `Unable to retrieve ${provider} OIDC signing keys`
+    );
+  }
+  const body = await res.json();
+  const keys = Array.isArray(body?.keys) ? body.keys : [];
+
+  if (JWKS_CACHE.size >= MAX_JWKS_CACHE_ENTRIES) {
+    const oldestKey = JWKS_CACHE.keys().next().value;
+    JWKS_CACHE.delete(oldestKey);
+  }
+  JWKS_CACHE.set(provider, {
+    keys,
+    expiresAt: nowMs + JWKS_CACHE_TTL_MS,
+  });
+  return keys;
+}
+
+/**
+ * Verify a JWS signature against a candidate JWK using Web Crypto (`RS256` or `ES256`).
+ */
+async function verifyJwtSignatureWithJwk(alg, jwk, signingInputBytes, sigBytes) {
+  if (alg === "RS256" && jwk.kty === "RSA" && jwk.n && jwk.e) {
+    const cryptoKey = await crypto.subtle.importKey(
+      "jwk",
+      { kty: "RSA", n: jwk.n, e: jwk.e },
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      false,
+      ["verify"]
+    );
+    return crypto.subtle.verify(
+      { name: "RSASSA-PKCS1-v1_5" },
+      cryptoKey,
+      sigBytes,
+      signingInputBytes
+    );
+  }
+
+  if (alg === "ES256" && jwk.kty === "EC" && jwk.x && jwk.y) {
+    const cryptoKey = await crypto.subtle.importKey(
+      "jwk",
+      { kty: "EC", crv: jwk.crv || "P-256", x: jwk.x, y: jwk.y },
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["verify"]
+    );
+    return crypto.subtle.verify(
+      { name: "ECDSA", hash: "SHA-256" },
+      cryptoKey,
+      sigBytes,
+      signingInputBytes
+    );
+  }
+
+  return false;
+}
+
+/**
+ * Cryptographically verify and validate an OpenID Connect JWT `id_token` (Google, Microsoft, Apple).
+ */
+async function verifyAndDecodeIdToken(idToken, provider, env) {
+  const parts = String(idToken || "").trim().split(".");
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+    throw new ClientHttpError(400, "Invalid OIDC id_token format");
+  }
+
+  let header;
+  let claims;
+  let sigBytes;
+  try {
+    header = JSON.parse(new TextDecoder().decode(base64UrlToBytes(parts[0])));
+    claims = JSON.parse(new TextDecoder().decode(base64UrlToBytes(parts[1])));
+    sigBytes = base64UrlToBytes(parts[2]);
+  } catch {
+    throw new ClientHttpError(400, "Invalid OIDC id_token encoding");
+  }
+
+  const alg = String(header?.alg || "");
+  if (alg !== "RS256" && alg !== "ES256") {
+    throw new ClientHttpError(401, "Unsupported OIDC id_token signing algorithm");
+  }
 
   const nowSeconds = Math.floor(Date.now() / 1000);
-  if (claims.exp && Number(claims.exp) < nowSeconds - 60) {
-    throw new Error("OAuth id_token has expired");
+  if (typeof claims.exp !== "number" || !Number.isFinite(claims.exp)) {
+    throw new ClientHttpError(401, "OIDC id_token is missing expiration (exp)");
+  }
+  if (claims.exp < nowSeconds - 60) {
+    throw new ClientHttpError(401, "OAuth id_token has expired");
+  }
+  if (claims.nbf != null && Number(claims.nbf) > nowSeconds + 60) {
+    throw new ClientHttpError(401, "OAuth id_token is not yet valid");
   }
 
-  const iss = String(claims.iss || "").toLowerCase();
-  if (provider === "google" && iss && !iss.includes("accounts.google.com")) {
-    throw new Error("Invalid Google id_token issuer");
+  const iss = String(claims.iss || "").trim();
+  if (!iss) {
+    throw new ClientHttpError(401, "OIDC id_token is missing issuer (iss)");
   }
-  if (
-    provider === "microsoft" &&
-    iss &&
-    !iss.includes("microsoftonline.com") &&
-    !iss.includes("sts.windows.net") &&
-    !iss.includes("live.com")
-  ) {
-    throw new Error("Invalid Microsoft id_token issuer");
-  }
-  if (provider === "apple" && iss && !iss.includes("appleid.apple.com")) {
-    throw new Error("Invalid Apple id_token issuer");
+
+  if (provider === "google") {
+    if (iss !== "https://accounts.google.com" && iss !== "accounts.google.com") {
+      throw new ClientHttpError(401, "Invalid Google id_token issuer");
+    }
+  } else if (provider === "microsoft") {
+    const validMsIssuer =
+      /^https:\/\/(login\.microsoftonline\.com|sts\.windows\.net)\/[a-z0-9-]+\/(v2\.0)?$/i.test(
+        iss
+      ) || iss === "https://login.live.com";
+    if (!validMsIssuer) {
+      throw new ClientHttpError(401, "Invalid Microsoft id_token issuer");
+    }
+  } else if (provider === "apple") {
+    if (iss !== "https://appleid.apple.com") {
+      throw new ClientHttpError(401, "Invalid Apple id_token issuer");
+    }
+  } else {
+    throw new ClientHttpError(
+      400,
+      `OIDC id_token sign-in is not supported for provider '${provider}'`
+    );
   }
 
   const expectedClientId =
@@ -644,19 +873,56 @@ function decodeAndValidateIdToken(idToken, provider, env) {
       ? env.MICROSOFT_CLIENT_ID
       : provider === "apple"
       ? env.APPLE_CLIENT_ID
-      : provider === "github"
-      ? env.GITHUB_CLIENT_ID
       : null;
 
-  if (expectedClientId && claims.aud && claims.aud !== expectedClientId) {
-    const audList = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+  if (expectedClientId) {
+    const audList = Array.isArray(claims.aud)
+      ? claims.aud
+      : claims.aud
+      ? [claims.aud]
+      : [];
     if (!audList.includes(expectedClientId)) {
-      throw new Error(`OAuth id_token audience does not match configured ${provider} client ID`);
+      throw new ClientHttpError(
+        401,
+        `OAuth id_token audience does not match configured ${provider} client ID`
+      );
     }
   }
 
+  const signingInputBytes = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
+  let jwks = await getProviderJwks(provider, env, false);
+  let candidates = header.kid
+    ? jwks.filter((k) => k.kid === header.kid)
+    : jwks;
+
+  if (candidates.length === 0 && header.kid && !(env && env.OIDC_TEST_JWKS)) {
+    jwks = await getProviderJwks(provider, env, true);
+    candidates = jwks.filter((k) => k.kid === header.kid);
+  }
+
+  let signatureVerified = false;
+  for (const jwk of candidates) {
+    try {
+      if (await verifyJwtSignatureWithJwk(alg, jwk, signingInputBytes, sigBytes)) {
+        signatureVerified = true;
+        break;
+      }
+    } catch {
+      // Try next matching JWK
+    }
+  }
+
+  if (!signatureVerified) {
+    throw new ClientHttpError(401, "Invalid OIDC id_token cryptographic signature");
+  }
+
+  const sub = String(claims.sub || claims.oid || "").trim();
+  if (!sub) {
+    throw new ClientHttpError(401, "OIDC id_token is missing subject (sub)");
+  }
+
   return {
-    provider_user_id: String(claims.sub || claims.oid || claims.id || ""),
+    provider_user_id: sub,
     email: claims.email || claims.preferred_username || null,
     display_name: claims.name || claims.preferred_username || claims.email || null,
   };
@@ -667,8 +933,9 @@ function decodeAndValidateIdToken(idToken, provider, env) {
  */
 async function exchangeGitHubCode(code, redirectUri, env) {
   if (!env.GITHUB_CLIENT_ID || !env.GITHUB_CLIENT_SECRET) {
-    throw new Error(
-      "GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET must be configured on the Worker"
+    throw new ClientHttpError(
+      503,
+      "GitHub OAuth is not configured on this server"
     );
   }
 
@@ -681,55 +948,67 @@ async function exchangeGitHubCode(code, redirectUri, env) {
     tokenPayload.redirect_uri = redirectUri;
   }
 
-  const tokenRes = await fetch("https://github.com/login/oauth/access_token", {
-    method: "POST",
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-      "User-Agent": "Airport-Tracker-Worker",
+  const tokenRes = await fetchWithTimeout(
+    "https://github.com/login/oauth/access_token",
+    {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "Airport-Tracker-Worker",
+      },
+      body: JSON.stringify(tokenPayload),
     },
-    body: JSON.stringify(tokenPayload),
-  });
+    5000
+  );
 
   const tokenData = await tokenRes.json();
   if (!tokenRes.ok || !tokenData.access_token) {
-    throw new Error(
+    throw new ClientHttpError(
+      401,
       tokenData.error_description ||
         tokenData.error ||
         "Failed to exchange GitHub OAuth code for access token"
     );
   }
 
-  const userRes = await fetch("https://api.github.com/user", {
-    headers: {
-      Authorization: `Bearer ${tokenData.access_token}`,
-      Accept: "application/vnd.github+json",
-      "User-Agent": "Airport-Tracker-Worker",
+  const userRes = await fetchWithTimeout(
+    "https://api.github.com/user",
+    {
+      headers: {
+        Authorization: `Bearer ${tokenData.access_token}`,
+        Accept: "application/vnd.github+json",
+        "User-Agent": "Airport-Tracker-Worker",
+      },
     },
-  });
+    5000
+  );
 
   const ghUser = await userRes.json();
   if (!userRes.ok || !ghUser || !ghUser.id) {
-    throw new Error(ghUser?.message || "Failed to fetch GitHub user profile");
+    throw new ClientHttpError(401, "Failed to fetch GitHub user profile");
   }
 
   let primaryEmail = ghUser.email || null;
   if (!primaryEmail) {
     try {
-      const emailsRes = await fetch("https://api.github.com/user/emails", {
-        headers: {
-          Authorization: `Bearer ${tokenData.access_token}`,
-          Accept: "application/vnd.github+json",
-          "User-Agent": "Airport-Tracker-Worker",
+      const emailsRes = await fetchWithTimeout(
+        "https://api.github.com/user/emails",
+        {
+          headers: {
+            Authorization: `Bearer ${tokenData.access_token}`,
+            Accept: "application/vnd.github+json",
+            "User-Agent": "Airport-Tracker-Worker",
+          },
         },
-      });
+        4000
+      );
       if (emailsRes.ok) {
         const emails = await emailsRes.json();
         if (Array.isArray(emails)) {
           const found =
             emails.find((e) => e.primary && e.verified) ||
-            emails.find((e) => e.verified) ||
-            emails[0];
+            emails.find((e) => e.verified);
           if (found && found.email) {
             primaryEmail = found.email;
           }
@@ -753,8 +1032,9 @@ async function exchangeGitHubCode(code, redirectUri, env) {
  */
 async function exchangeMicrosoftCode(code, redirectUri, env) {
   if (!env.MICROSOFT_CLIENT_ID || !env.MICROSOFT_CLIENT_SECRET) {
-    throw new Error(
-      "MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET must be configured on the Worker"
+    throw new ClientHttpError(
+      503,
+      "Microsoft OAuth is not configured on this server"
     );
   }
 
@@ -769,7 +1049,7 @@ async function exchangeMicrosoftCode(code, redirectUri, env) {
     form.set("redirect_uri", redirectUri);
   }
 
-  const tokenRes = await fetch(
+  const tokenRes = await fetchWithTimeout(
     "https://login.microsoftonline.com/common/oauth2/v2.0/token",
     {
       method: "POST",
@@ -777,12 +1057,14 @@ async function exchangeMicrosoftCode(code, redirectUri, env) {
         "Content-Type": "application/x-www-form-urlencoded",
       },
       body: form.toString(),
-    }
+    },
+    5000
   );
 
   const tokenData = await tokenRes.json();
   if (!tokenRes.ok || (!tokenData.id_token && !tokenData.access_token)) {
-    throw new Error(
+    throw new ClientHttpError(
+      401,
       tokenData.error_description ||
         tokenData.error ||
         "Failed to exchange Microsoft OAuth code"
@@ -790,17 +1072,21 @@ async function exchangeMicrosoftCode(code, redirectUri, env) {
   }
 
   if (tokenData.id_token) {
-    return decodeAndValidateIdToken(tokenData.id_token, "microsoft", env);
+    return verifyAndDecodeIdToken(tokenData.id_token, "microsoft", env);
   }
 
-  const graphRes = await fetch("https://graph.microsoft.com/v1.0/me", {
-    headers: {
-      Authorization: `Bearer ${tokenData.access_token}`,
+  const graphRes = await fetchWithTimeout(
+    "https://graph.microsoft.com/v1.0/me",
+    {
+      headers: {
+        Authorization: `Bearer ${tokenData.access_token}`,
+      },
     },
-  });
+    5000
+  );
   const msUser = await graphRes.json();
   if (!graphRes.ok || !msUser || !msUser.id) {
-    throw new Error("Failed to fetch Microsoft user profile");
+    throw new ClientHttpError(401, "Failed to fetch Microsoft user profile");
   }
 
   return {
@@ -815,8 +1101,9 @@ async function exchangeMicrosoftCode(code, redirectUri, env) {
  */
 async function exchangeGoogleCode(code, redirectUri, env) {
   if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) {
-    throw new Error(
-      "GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be configured on the Worker"
+    throw new ClientHttpError(
+      503,
+      "Google OAuth is not configured on this server"
     );
   }
 
@@ -830,17 +1117,22 @@ async function exchangeGoogleCode(code, redirectUri, env) {
     form.set("redirect_uri", redirectUri);
   }
 
-  const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
+  const tokenRes = await fetchWithTimeout(
+    "https://oauth2.googleapis.com/token",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: form.toString(),
     },
-    body: form.toString(),
-  });
+    5000
+  );
 
   const tokenData = await tokenRes.json();
   if (!tokenRes.ok || (!tokenData.id_token && !tokenData.access_token)) {
-    throw new Error(
+    throw new ClientHttpError(
+      401,
       tokenData.error_description ||
         tokenData.error ||
         "Failed to exchange Google OAuth code for token"
@@ -848,20 +1140,21 @@ async function exchangeGoogleCode(code, redirectUri, env) {
   }
 
   if (tokenData.id_token) {
-    return decodeAndValidateIdToken(tokenData.id_token, "google", env);
+    return verifyAndDecodeIdToken(tokenData.id_token, "google", env);
   }
 
-  const userRes = await fetch(
+  const userRes = await fetchWithTimeout(
     "https://openidconnect.googleapis.com/v1/userinfo",
     {
       headers: {
         Authorization: `Bearer ${tokenData.access_token}`,
       },
-    }
+    },
+    5000
   );
   const gUser = await userRes.json();
   if (!userRes.ok || !gUser || !gUser.sub) {
-    throw new Error("Failed to fetch Google user profile");
+    throw new ClientHttpError(401, "Failed to fetch Google user profile");
   }
 
   return {
@@ -925,10 +1218,6 @@ async function renameUsernameInDb(db, oldUsername, rawNewUsername) {
     return { error: `Username '${newUsername}' is already taken`, status: 409 };
   }
 
-  await getUserPasskeys(db, oldUsername);
-  await ensureOAuthTables(db);
-  await ensureSecurityTables(db);
-
   await db.batch([
     db.prepare("PRAGMA defer_foreign_keys = ON"),
     db
@@ -981,15 +1270,56 @@ function calculateDistanceKm(lat1, lon1, lat2, lon2) {
 }
 
 /**
- * Verify Bearer token against `users.session_token` in D1 (with fallback to env.API_SECRET).
- * Returns `{ user, errorResponse }`.
+ * Parse and normalize API key scopes into a validated array.
  */
-async function authenticateRequest(request, env, db) {
+function parseApiKeyScopes(rawScopes) {
+  if (!rawScopes) return [...DEFAULT_API_KEY_SCOPES];
+  const items = Array.isArray(rawScopes)
+    ? rawScopes
+    : String(rawScopes).split(",");
+  const cleaned = [
+    ...new Set(
+      items
+        .map((s) => String(s || "").trim().toLowerCase())
+        .filter((s) => VALID_API_KEY_SCOPES.includes(s))
+    ),
+  ];
+  return cleaned.length > 0 ? cleaned : [...DEFAULT_API_KEY_SCOPES];
+}
+
+/**
+ * Check whether an authenticated principal satisfies a required scope.
+ * Interactive sessions and `env.API_SECRET` carry full user scopes; `atk_...` keys are least-privilege.
+ */
+function hasRequiredScope(user, requiredScope) {
+  if (!user) return false;
+  if (!requiredScope) return true;
+  if (user.authType !== "api_key") return true;
+
+  const scopes = Array.isArray(user.scopes) ? user.scopes : DEFAULT_API_KEY_SCOPES;
+  if (scopes.includes("admin") && user.isAdmin) {
+    return true;
+  }
+  if (requiredScope === "account:read") {
+    return scopes.includes("account:read") || scopes.includes("account:write");
+  }
+  return scopes.includes(requiredScope);
+}
+
+/**
+ * Verify Bearer token against `user_api_keys`, `user_sessions`, or `users.session_token` in D1
+ * (with fallback to env.API_SECRET), enforcing optional API key scopes and throttled background tracking.
+ */
+async function authenticateRequest(request, env, db, ctx = null, requiredScope = null) {
   const authHeader = request.headers.get("Authorization");
   if (!authHeader || !authHeader.startsWith("Bearer ")) {
     return {
       user: null,
-      errorResponse: jsonResponse({ error: "Unauthorized: Missing token" }, { status: 401 }),
+      errorResponse: jsonResponse(
+        { error: "Unauthorized: Missing token" },
+        { status: 401 },
+        db
+      ),
     };
   }
 
@@ -997,216 +1327,233 @@ async function authenticateRequest(request, env, db) {
   if (!token) {
     return {
       user: null,
-      errorResponse: jsonResponse({ error: "Unauthorized: Missing token" }, { status: 401 }),
+      errorResponse: jsonResponse(
+        { error: "Unauthorized: Missing token" },
+        { status: 401 },
+        db
+      ),
     };
   }
 
+  const nowMs = Date.now();
+  const scheduleBackground = (promise) => {
+    const safePromise = Promise.resolve(promise).catch(() => {});
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(safePromise);
+    }
+  };
+
   // 1. Check if token is a Personal Access Token / API key (`atk_...`) via a single JOIN query
   if (token.startsWith("atk_")) {
-    try {
-      const keyHash = await sha256Hex(token);
-      let joinedRow;
-      try {
-        joinedRow = await db
-          .prepare(
-            `SELECT u.*, k.id AS api_key_id, k.expires_at AS api_key_expires_at
-             FROM user_api_keys k
-             JOIN users u ON u.username = k.username
-             WHERE k.key_hash = ?`
-          )
-          .bind(keyHash)
-          .first();
-      } catch {
-        await ensureSecurityTables(db, true);
-        joinedRow = await db
-          .prepare(
-            `SELECT u.*, k.id AS api_key_id, k.expires_at AS api_key_expires_at
-             FROM user_api_keys k
-             JOIN users u ON u.username = k.username
-             WHERE k.key_hash = ?`
-          )
-          .bind(keyHash)
-          .first();
-      }
-
-      if (!joinedRow) {
-        return {
-          user: null,
-          errorResponse: jsonResponse(
-            { error: "Unauthorized: Invalid or revoked API key" },
-            { status: 401 }
-          ),
-        };
-      }
-
-      if (
-        joinedRow.api_key_expires_at &&
-        Number(joinedRow.api_key_expires_at) < Date.now()
-      ) {
-        return {
-          user: null,
-          errorResponse: jsonResponse(
-            { error: "Unauthorized: API key has expired" },
-            { status: 401 }
-          ),
-        };
-      }
-
-      const accountStatus = joinedRow.status || "approved";
-      if (accountStatus !== "approved") {
-        return {
-          user: null,
-          errorResponse: jsonResponse(
-            {
-              error: "Account is not approved",
-              status: accountStatus,
-            },
-            { status: 403 }
-          ),
-        };
-      }
-
-      // Fire-and-forget last_used_at update so it does not add write latency to the response
-      db.prepare(
-        "UPDATE user_api_keys SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?"
+    const keyHash = await sha256Hex(token);
+    const joinedRow = await db
+      .prepare(
+        `SELECT u.*, k.id AS api_key_id, k.expires_at AS api_key_expires_at, k.last_used_at AS api_key_last_used_at, k.scopes AS api_key_scopes
+         FROM user_api_keys k
+         JOIN users u ON u.username = k.username
+         WHERE k.key_hash = ?`
       )
-        .bind(joinedRow.api_key_id)
-        .run()
-        .catch(() => {});
+      .bind(keyHash)
+      .first();
 
-      joinedRow.isAdmin = isUserAdmin(joinedRow);
-      joinedRow.role = joinedRow.isAdmin ? "admin" : joinedRow.role || "user";
-      joinedRow.status = accountStatus;
-      joinedRow.authType = "api_key";
-      joinedRow.apiKeyId = joinedRow.api_key_id;
-      return { user: joinedRow, errorResponse: null };
-    } catch {
-      // Fall through if user_api_keys table check fails
+    if (!joinedRow) {
+      return {
+        user: null,
+        errorResponse: jsonResponse(
+          { error: "Unauthorized: Invalid or revoked API key" },
+          { status: 401 },
+          db
+        ),
+      };
     }
+
+    if (
+      joinedRow.api_key_expires_at &&
+      Number(joinedRow.api_key_expires_at) < nowMs
+    ) {
+      return {
+        user: null,
+        errorResponse: jsonResponse(
+          { error: "Unauthorized: API key has expired" },
+          { status: 401 },
+          db
+        ),
+      };
+    }
+
+    const accountStatus = joinedRow.status || "approved";
+    if (accountStatus !== "approved") {
+      return {
+        user: null,
+        errorResponse: jsonResponse(
+          {
+            error: "Account is not approved",
+            status: accountStatus,
+          },
+          { status: 403 },
+          db
+        ),
+      };
+    }
+
+    // Throttle last_used_at writes to at most once every 5 minutes and register with ctx.waitUntil()
+    const lastUsedMs = parseSqliteTimestampMs(joinedRow.api_key_last_used_at);
+    if (!lastUsedMs || nowMs - lastUsedMs >= LAST_USED_UPDATE_INTERVAL_MS) {
+      scheduleBackground(
+        db
+          .prepare(
+            "UPDATE user_api_keys SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?"
+          )
+          .bind(joinedRow.api_key_id)
+          .run()
+      );
+    }
+
+    joinedRow.isAdmin = isUserAdmin(joinedRow);
+    joinedRow.role = joinedRow.isAdmin ? "admin" : joinedRow.role || "user";
+    joinedRow.status = accountStatus;
+    joinedRow.authType = "api_key";
+    joinedRow.apiKeyId = joinedRow.api_key_id;
+    joinedRow.scopes = parseApiKeyScopes(joinedRow.api_key_scopes);
+
+    if (requiredScope && !hasRequiredScope(joinedRow, requiredScope)) {
+      return {
+        user: null,
+        errorResponse: jsonResponse(
+          {
+            error: `Forbidden: API key lacks required '${requiredScope}' scope for this endpoint`,
+            required_scope: requiredScope,
+          },
+          { status: 403 },
+          db
+        ),
+      };
+    }
+
+    return { user: joinedRow, errorResponse: null };
   }
 
-  // 2. Check multi-device `user_sessions` table via a single JOIN query (1 D1 read instead of 3 round-trips)
-  try {
-    let joinedSession;
-    try {
-      joinedSession = await db
-        .prepare(
-          `SELECT u.*, s.id AS session_id, s.expires_at AS session_expires_at
-           FROM user_sessions s
-           JOIN users u ON u.username = s.username
-           WHERE s.token = ?`
-        )
-        .bind(token)
-        .first();
-    } catch {
-      await ensureSecurityTables(db, true);
-      joinedSession = await db
-        .prepare(
-          `SELECT u.*, s.id AS session_id, s.expires_at AS session_expires_at
-           FROM user_sessions s
-           JOIN users u ON u.username = s.username
-           WHERE s.token = ?`
-        )
-        .bind(token)
-        .first();
-    }
+  // 2. Check multi-device `user_sessions` table via a single JOIN query
+  const joinedSession = await db
+    .prepare(
+      `SELECT u.*, s.id AS session_id, s.expires_at AS session_expires_at, s.last_used_at AS session_last_used_at
+       FROM user_sessions s
+       JOIN users u ON u.username = s.username
+       WHERE s.token = ?`
+    )
+    .bind(token)
+    .first();
 
-    if (joinedSession) {
-      if (
-        joinedSession.session_expires_at &&
-        Number(joinedSession.session_expires_at) < Date.now()
-      ) {
-        db.prepare("DELETE FROM user_sessions WHERE id = ?")
+  if (joinedSession) {
+    if (
+      joinedSession.session_expires_at &&
+      Number(joinedSession.session_expires_at) < nowMs
+    ) {
+      scheduleBackground(
+        db
+          .prepare("DELETE FROM user_sessions WHERE id = ?")
           .bind(joinedSession.session_id)
           .run()
-          .catch(() => {});
-        return {
-          user: null,
-          errorResponse: jsonResponse(
-            { error: "Unauthorized: Session has expired" },
-            { status: 401 }
-          ),
-        };
-      }
-
-      const accountStatus = joinedSession.status || "approved";
-      if (accountStatus !== "approved") {
-        return {
-          user: null,
-          errorResponse: jsonResponse(
-            {
-              error:
-                accountStatus === "pending"
-                  ? "Your account is awaiting admin approval"
-                  : "Your account is not approved",
-              status: accountStatus,
-              pending_approval: accountStatus === "pending",
-            },
-            { status: 403 }
-          ),
-        };
-      }
-
-      // Update last_used_at asynchronously without blocking the API response
-      db.prepare(
-        "UPDATE user_sessions SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?"
-      )
-        .bind(joinedSession.session_id)
-        .run()
-        .catch(() => {});
-
-      joinedSession.isAdmin = isUserAdmin(joinedSession);
-      joinedSession.role = joinedSession.isAdmin
-        ? "admin"
-        : joinedSession.role || "user";
-      joinedSession.status = accountStatus;
-      joinedSession.currentSessionToken = token;
-      joinedSession.currentSessionId = joinedSession.session_id;
-      return { user: joinedSession, errorResponse: null };
+      );
+      return {
+        user: null,
+        errorResponse: jsonResponse(
+          { error: "Unauthorized: Session has expired" },
+          { status: 401 },
+          db
+        ),
+      };
     }
-  } catch {
-    // Fall through to legacy session_token check
+
+    const accountStatus = joinedSession.status || "approved";
+    if (accountStatus !== "approved") {
+      return {
+        user: null,
+        errorResponse: jsonResponse(
+          {
+            error:
+              accountStatus === "pending"
+                ? "Your account is awaiting admin approval"
+                : "Your account is not approved",
+            status: accountStatus,
+            pending_approval: accountStatus === "pending",
+          },
+          { status: 403 },
+          db
+        ),
+      };
+    }
+
+    // Throttle last_used_at updates to once per 5 minutes via ctx.waitUntil()
+    const lastUsedMs = parseSqliteTimestampMs(joinedSession.session_last_used_at);
+    if (!lastUsedMs || nowMs - lastUsedMs >= LAST_USED_UPDATE_INTERVAL_MS) {
+      scheduleBackground(
+        db
+          .prepare(
+            "UPDATE user_sessions SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?"
+          )
+          .bind(joinedSession.session_id)
+          .run()
+      );
+    }
+
+    joinedSession.isAdmin = isUserAdmin(joinedSession);
+    joinedSession.role = joinedSession.isAdmin
+      ? "admin"
+      : joinedSession.role || "user";
+    joinedSession.status = accountStatus;
+    joinedSession.authType = "session";
+    joinedSession.scopes = ["*"];
+    joinedSession.currentSessionToken = token;
+    joinedSession.currentSessionId = joinedSession.session_id;
+    return { user: joinedSession, errorResponse: null };
   }
 
   // 3. Fallback: check legacy `users.session_token` column
-  try {
-    const user = await db
-      .prepare("SELECT * FROM users WHERE session_token = ?")
-      .bind(token)
-      .first();
+  const legacyUser = await db
+    .prepare("SELECT * FROM users WHERE session_token = ?")
+    .bind(token)
+    .first();
 
-    if (user) {
-      const accountStatus = user.status || "approved";
-      if (accountStatus !== "approved") {
-        return {
-          user: null,
-          errorResponse: jsonResponse(
-            {
-              error:
-                accountStatus === "pending"
-                  ? "Your account is awaiting admin approval"
-                  : "Your account is not approved",
-              status: accountStatus,
-              pending_approval: accountStatus === "pending",
-            },
-            { status: 403 }
-          ),
-        };
-      }
-      user.isAdmin = isUserAdmin(user);
-      user.role = user.isAdmin ? "admin" : user.role || "user";
-      user.status = accountStatus;
-      user.currentSessionToken = token;
-      return { user, errorResponse: null };
+  if (legacyUser) {
+    const accountStatus = legacyUser.status || "approved";
+    if (accountStatus !== "approved") {
+      return {
+        user: null,
+        errorResponse: jsonResponse(
+          {
+            error:
+              accountStatus === "pending"
+                ? "Your account is awaiting admin approval"
+                : "Your account is not approved",
+            status: accountStatus,
+            pending_approval: accountStatus === "pending",
+          },
+          { status: 403 },
+          db
+        ),
+      };
     }
-  } catch {
-    // If users table does not exist yet, fall through to API_SECRET check
+    legacyUser.isAdmin = isUserAdmin(legacyUser);
+    legacyUser.role = legacyUser.isAdmin ? "admin" : legacyUser.role || "user";
+    legacyUser.status = accountStatus;
+    legacyUser.authType = "session";
+    legacyUser.scopes = ["*"];
+    legacyUser.currentSessionToken = token;
+    return { user: legacyUser, errorResponse: null };
   }
 
-  // 2. Fallback: allow static env.API_SECRET for CLI / administrative tasks if configured
+  // 4. Fallback: allow static env.API_SECRET for CLI / administrative tasks if configured
   if (env.API_SECRET && token === env.API_SECRET) {
     return {
-      user: { username: null, isApiSecret: true, isAdmin: true, role: "admin" },
+      user: {
+        username: null,
+        isApiSecret: true,
+        isAdmin: true,
+        role: "admin",
+        authType: "api_secret",
+        scopes: ["*"],
+      },
       errorResponse: null,
     };
   }
@@ -1215,15 +1562,29 @@ async function authenticateRequest(request, env, db) {
     user: null,
     errorResponse: jsonResponse(
       { error: "Unauthorized: Invalid or expired session" },
-      { status: 401 }
+      { status: 401 },
+      db
     ),
   };
 }
 
+let visitCacheEpoch = 1;
+let airportsCacheEpoch = 1;
+
+function buildVersionedCacheKey(url, domain = "visits") {
+  const epoch = domain === "airports" ? airportsCacheEpoch : visitCacheEpoch;
+  return new Request(
+    `${url.origin}/__edge_cache/v${epoch}${url.pathname}${url.search}`,
+    { method: "GET" }
+  );
+}
+
 /**
- * Invalidate cached GET responses when data changes.
+ * Invalidate cached GET responses when visit data changes (bumps cache epoch to invalidate
+ * all parameterized/paginated URLs and purges canonical edge URLs).
  */
 function invalidateVisitCaches(cache, origin, usernames = []) {
+  visitCacheEpoch += 1;
   const urlsToPurge = new Set([
     `${origin}/api/visits`,
     `${origin}/api/visits/airports`,
@@ -1244,6 +1605,11 @@ function invalidateVisitCaches(cache, origin, usernames = []) {
   return Promise.all([...urlsToPurge].map((u) => cache.delete(u)));
 }
 
+function invalidateAirportCaches(cache, origin) {
+  airportsCacheEpoch += 1;
+  return cache.delete(`${origin}/api/airports`);
+}
+
 /**
  * Fetch reference airport metadata for a set of IATA codes in a single query.
  */
@@ -1259,55 +1625,97 @@ async function lookupAirportsMap(db, codes) {
   const map = new Map();
   if (uniqueCodes.length === 0) return map;
 
-  try {
-    const placeholders = uniqueCodes.map(() => "?").join(", ");
-    const { results } = await db
-      .prepare(
-        `SELECT iata_code, name, city, country, latitude, longitude FROM airports WHERE iata_code IN (${placeholders})`
-      )
-      .bind(...uniqueCodes)
-      .all();
+  const placeholders = uniqueCodes.map(() => "?").join(", ");
+  const { results } = await db
+    .prepare(
+      `SELECT iata_code, name, city, country, latitude, longitude FROM airports WHERE iata_code IN (${placeholders})`
+    )
+    .bind(...uniqueCodes)
+    .all();
 
-    for (const row of results || []) {
-      map.set(row.iata_code.toUpperCase(), row);
-    }
-  } catch {
-    // Gracefully continue if airports reference table migration hasn't been applied yet
+  for (const row of results || []) {
+    map.set(row.iata_code.toUpperCase(), row);
   }
   return map;
 }
 
 /**
  * Find the closest airports in the `airports` reference table to a given GPS (latitude, longitude) point.
+ * Uses an indexed SQL bounding-box query first (`idx_airports_lat_lon`), falling back to a full scan only if needed.
  */
-async function findNearestAirports(db, lat, lon, limit = 5) {
+async function findNearestAirports(db, lat, lon, limit = 5, maxKm = null) {
   const numLat = Number(lat);
   const numLon = Number(lon);
-  if (!Number.isFinite(numLat) || !Number.isFinite(numLon)) {
+  if (!isValidCoordinatePair(numLat, numLon)) {
     return [];
   }
 
-  // Coarse bounding-box filter (~3 degrees lat/lon around the point) with fallback to full table scan
-  const { results } = await db
-    .prepare(
-      "SELECT iata_code, name, city, country, latitude, longitude FROM airports WHERE latitude IS NOT NULL AND longitude IS NOT NULL"
-    )
-    .all();
+  const clampedLimit = Math.max(1, Math.min(Number(limit) || 5, 50));
+  const latDelta =
+    maxKm != null && Number.isFinite(maxKm) && maxKm > 0 && maxKm < 330
+      ? Math.max(0.5, (maxKm / 111.0) * 1.25)
+      : 3.5;
+  const minLat = Math.max(-90, numLat - latDelta);
+  const maxLat = Math.min(90, numLat + latDelta);
+  const cosLat = Math.max(0.1, Math.cos((numLat * Math.PI) / 180));
+  const lonDelta = Math.min(180, latDelta / cosLat);
+  const minLon = numLon - lonDelta;
+  const maxLon = numLon + lonDelta;
 
-  const ranked = [];
-  for (const row of results || []) {
-    const distKm = calculateDistanceKm(numLat, numLon, row.latitude, row.longitude);
-    if (distKm != null) {
-      ranked.push({
-        ...row,
-        distance_from_location_km: distKm,
-        distance_from_location_miles: Math.round(distKm * KM_TO_MILES * 10) / 10,
-      });
-    }
+  let candidateRows;
+  if (minLon >= -180 && maxLon <= 180) {
+    const { results } = await db
+      .prepare(
+        `SELECT iata_code, name, city, country, latitude, longitude
+         FROM airports
+         WHERE latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ?`
+      )
+      .bind(minLat, maxLat, minLon, maxLon)
+      .all();
+    candidateRows = results || [];
+  } else {
+    const wrappedMinLon = minLon < -180 ? minLon + 360 : minLon;
+    const wrappedMaxLon = maxLon > 180 ? maxLon - 360 : maxLon;
+    const { results } = await db
+      .prepare(
+        `SELECT iata_code, name, city, country, latitude, longitude
+         FROM airports
+         WHERE latitude BETWEEN ? AND ? AND (longitude >= ? OR longitude <= ?)`
+      )
+      .bind(minLat, maxLat, wrappedMinLon, wrappedMaxLon)
+      .all();
+    candidateRows = results || [];
   }
 
-  ranked.sort((a, b) => a.distance_from_location_km - b.distance_from_location_km);
-  return ranked.slice(0, Math.max(1, Math.min(limit, 50)));
+  const rankRows = (rows) => {
+    const out = [];
+    for (const row of rows) {
+      const distKm = calculateDistanceKm(numLat, numLon, row.latitude, row.longitude);
+      if (distKm != null && (maxKm == null || !Number.isFinite(maxKm) || distKm <= maxKm)) {
+        out.push({
+          ...row,
+          distance_from_location_km: distKm,
+          distance_from_location_miles: Math.round(distKm * KM_TO_MILES * 10) / 10,
+        });
+      }
+    }
+    out.sort((a, b) => a.distance_from_location_km - b.distance_from_location_km);
+    return out;
+  };
+
+  let ranked = rankRows(candidateRows);
+
+  // Fallback to full scan only if bounding box returned fewer than requested and radius isn't bounded within the box
+  if (ranked.length < clampedLimit && (maxKm == null || !Number.isFinite(maxKm) || maxKm > 330)) {
+    const { results: allRows } = await db
+      .prepare(
+        "SELECT iata_code, name, city, country, latitude, longitude FROM airports WHERE latitude IS NOT NULL AND longitude IS NOT NULL"
+      )
+      .all();
+    ranked = rankRows(allRows || []);
+  }
+
+  return ranked.slice(0, clampedLimit);
 }
 
 /**
@@ -1375,11 +1783,31 @@ const IATA_TO_ICAO_AIRLINES = {
 
 const FLIGHT_ROUTE_CACHE = new Map();
 const FLIGHT_ROUTE_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const MAX_FLIGHT_ROUTE_CACHE_ENTRIES = 250;
+
+function setFlightRouteCacheEntry(key, routePayload) {
+  const nowMs = Date.now();
+  if (FLIGHT_ROUTE_CACHE.size >= MAX_FLIGHT_ROUTE_CACHE_ENTRIES) {
+    for (const [k, v] of FLIGHT_ROUTE_CACHE.entries()) {
+      if (v.expiresAt <= nowMs) {
+        FLIGHT_ROUTE_CACHE.delete(k);
+      }
+    }
+    if (FLIGHT_ROUTE_CACHE.size >= MAX_FLIGHT_ROUTE_CACHE_ENTRIES) {
+      const oldestKey = FLIGHT_ROUTE_CACHE.keys().next().value;
+      FLIGHT_ROUTE_CACHE.delete(oldestKey);
+    }
+  }
+  FLIGHT_ROUTE_CACHE.set(key, {
+    data: routePayload,
+    expiresAt: nowMs + FLIGHT_ROUTE_CACHE_TTL_MS,
+  });
+}
 
 /**
  * Resolve a flight number / callsign (e.g., `BA968` or `BAW968`) to its origin and destination IATA codes.
- * 1. Checks the in-memory isolate flight route cache (`FLIGHT_ROUTE_CACHE`).
- * 2. Queries the free public ADSBdb Callsign API (`https://api.adsbdb.com/v0/callsign/{CALLSIGN}`)
+ * 1. Checks the bounded in-memory isolate flight route cache (`FLIGHT_ROUTE_CACHE`).
+ * 2. Queries the free public ADSBdb Callsign API (`https://api.adsbdb.com/v0/callsign/{CALLSIGN}`) with a 3s timeout
  *    and automatically upserts any missing origin/destination airport into the D1 `airports` reference table in a single batch.
  * 3. Falls back to previously logged flights with the same `flight_number` in D1 `airport_visits`.
  */
@@ -1388,11 +1816,14 @@ async function resolveFlightRoute(db, rawFlightNumber) {
     .trim()
     .toUpperCase()
     .replace(/\s+/g, "");
-  if (!cleaned) return null;
+  if (!cleaned || cleaned.length > MAX_FLIGHT_NUMBER_LENGTH) return null;
 
   const cachedRoute = FLIGHT_ROUTE_CACHE.get(cleaned);
-  if (cachedRoute && cachedRoute.expiresAt > Date.now()) {
-    return cachedRoute.data;
+  if (cachedRoute) {
+    if (cachedRoute.expiresAt > Date.now()) {
+      return cachedRoute.data;
+    }
+    FLIGHT_ROUTE_CACHE.delete(cleaned);
   }
 
   // Build candidate callsigns to try (e.g. BA968 -> ["BAW968", "BA968"], W43304 -> ["WMT3304", "WZZ3304", "WUK3304", "W43304"])
@@ -1428,14 +1859,15 @@ async function resolveFlightRoute(db, rawFlightNumber) {
 
   for (const callsign of candidates) {
     try {
-      const res = await fetch(
+      const res = await fetchWithTimeout(
         `https://api.adsbdb.com/v0/callsign/${encodeURIComponent(callsign)}`,
         {
           headers: {
             Accept: "application/json",
             "User-Agent": "Airport-Tracker-Worker",
           },
-        }
+        },
+        3000
       );
       if (!res.ok) continue;
 
@@ -1461,8 +1893,7 @@ async function resolveFlightRoute(db, rawFlightNumber) {
           ap &&
           ap.iata_code &&
           ap.name &&
-          ap.latitude != null &&
-          ap.longitude != null
+          isValidCoordinatePair(ap.latitude, ap.longitude)
         ) {
           upsertStmts.push(
             db
@@ -1473,9 +1904,9 @@ async function resolveFlightRoute(db, rawFlightNumber) {
               )
               .bind(
                 String(ap.iata_code).trim().toUpperCase(),
-                ap.name,
-                ap.municipality || null,
-                ap.country_name || null,
+                String(ap.name).slice(0, MAX_NAME_LENGTH),
+                ap.municipality ? String(ap.municipality).slice(0, MAX_NAME_LENGTH) : null,
+                ap.country_name ? String(ap.country_name).slice(0, MAX_NAME_LENGTH) : null,
                 Number(ap.latitude),
                 Number(ap.longitude)
               )
@@ -1485,6 +1916,7 @@ async function resolveFlightRoute(db, rawFlightNumber) {
       if (upsertStmts.length > 0) {
         try {
           await db.batch(upsertStmts);
+          airportsCacheEpoch += 1;
         } catch {
           // Non-fatal if airports table is read-only or unavailable
         }
@@ -1514,10 +1946,7 @@ async function resolveFlightRoute(db, rawFlightNumber) {
               )
             : null,
       };
-      FLIGHT_ROUTE_CACHE.set(cleaned, {
-        data: routePayload,
-        expiresAt: Date.now() + FLIGHT_ROUTE_CACHE_TTL_MS,
-      });
+      setFlightRouteCacheEntry(cleaned, routePayload);
       return routePayload;
     } catch {
       // Try next candidate or fall back to local D1 history
@@ -1564,7 +1993,8 @@ async function verifyRecaptchaToken(
   request,
   env,
   recaptchaToken,
-  expectedActions = ["signup", "register", "login", "password_reset"]
+  expectedActions = ["signup", "register", "login", "password_reset"],
+  db = null
 ) {
   const apiKey =
     env.RECAPTCHA_API_KEY ||
@@ -1584,7 +2014,8 @@ async function verifyRecaptchaToken(
       ok: false,
       errorResponse: jsonResponse(
         { error: "reCAPTCHA verification token is required" },
-        { status: 400 }
+        { status: 400 },
+        db
       ),
     };
   }
@@ -1596,11 +2027,22 @@ async function verifyRecaptchaToken(
   const minScore = Number(env.RECAPTCHA_MIN_SCORE || 0.5);
 
   if (apiKey) {
-    const siteKey =
-      env.RECAPTCHA_SITE_KEY || "6LcFGiwuAAAAAFMGjXiXaqEilTTODLbSAXiqYBRI";
-    const projectId = env.RECAPTCHA_PROJECT_ID || "charliem312-website";
-    const assessmentRes = await fetch(
-      `https://recaptchaenterprise.googleapis.com/v1/projects/${projectId}/assessments?key=${encodeURIComponent(apiKey)}`,
+    const siteKey = env.RECAPTCHA_SITE_KEY;
+    const projectId = env.RECAPTCHA_PROJECT_ID;
+    if (!siteKey || !projectId) {
+      return {
+        ok: false,
+        errorResponse: jsonResponse(
+          { error: "reCAPTCHA Enterprise is misconfigured on this server" },
+          { status: 503 },
+          db
+        ),
+      };
+    }
+    const assessmentRes = await fetchWithTimeout(
+      `https://recaptchaenterprise.googleapis.com/v1/projects/${encodeURIComponent(
+        projectId
+      )}/assessments?key=${encodeURIComponent(apiKey)}`,
       {
         method: "POST",
         headers: {
@@ -1613,7 +2055,8 @@ async function verifyRecaptchaToken(
             siteKey,
           },
         }),
-      }
+      },
+      4000
     );
 
     const assessmentData = await assessmentRes.json();
@@ -1641,7 +2084,8 @@ async function verifyRecaptchaToken(
               "reCAPTCHA Enterprise verification failed. Automated request blocked.",
             invalid_reason: tokenProps?.invalidReason || null,
           },
-          { status: 403 }
+          { status: 403 },
+          db
         ),
       };
     }
@@ -1661,13 +2105,14 @@ async function verifyRecaptchaToken(
   if (clientIp) {
     verifyForm.set("remoteip", clientIp);
   }
-  const verifyRes = await fetch(
+  const verifyRes = await fetchWithTimeout(
     "https://www.google.com/recaptcha/api/siteverify",
     {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: verifyForm.toString(),
-    }
+    },
+    4000
   );
   const verifyData = await verifyRes.json();
   if (
@@ -1679,7 +2124,8 @@ async function verifyRecaptchaToken(
       score: verifyData.score ?? null,
       errorResponse: jsonResponse(
         { error: "reCAPTCHA verification failed. Automated request blocked." },
-        { status: 403 }
+        { status: 403 },
+        db
       ),
     };
   }
@@ -1704,41 +2150,59 @@ export default {
     // Use D1 Sessions API for Global Read Replication support (with fallback)
     const bookmark = request.headers.get("x-d1-bookmark") ?? "first-unconstrained";
     const db = typeof env.DB.withSession === "function" ? env.DB.withSession(bookmark) : env.DB;
-    activeD1Session = db;
+    const respond = (data, init = {}) => jsonResponse(data, init, db);
 
-    const cacheHeaders = () => ({
+    const cacheHeaders = (extraHeaders = {}) => ({
       ...CORS_HEADERS,
       "Cache-Control": "public, max-age=60, s-maxage=300, stale-while-revalidate=600",
       ...(typeof db.getBookmark === "function" && db.getBookmark()
         ? { "x-d1-bookmark": db.getBookmark() }
         : {}),
+      ...extraHeaders,
     });
+
+    // =========================================================================
+    // GET /api/health - Lightweight JSON health check
+    // =========================================================================
+    if (request.method === "GET" && url.pathname === "/api/health") {
+      return respond({ status: "ok", service: "airport-tracker" });
+    }
 
     // =========================================================================
     // POST /api/recaptcha/assess - Verify a reCAPTCHA Enterprise token & request score
     // =========================================================================
     if (request.method === "POST" && url.pathname === "/api/recaptcha/assess") {
+      const rateLimitErr = await enforceRateLimit(
+        request,
+        env.AUTH_RATE_LIMITER,
+        "recaptcha",
+        db
+      );
+      if (rateLimitErr) return rateLimitErr;
+
+      const { data: body, errorResponse: jsonErr } = await parseJsonBody(request, db);
+      if (jsonErr) return jsonErr;
+
       try {
-        const body = await request.json();
         const token = body.recaptcha_token || body.token || "";
         const action = body.action ? String(body.action).toLowerCase() : "login";
-        const result = await verifyRecaptchaToken(request, env, token, [
-          action,
-          "login",
-          "signup",
-          "register",
-          "password_reset",
-        ]);
+        const result = await verifyRecaptchaToken(
+          request,
+          env,
+          token,
+          [action, "login", "signup", "register", "password_reset"],
+          db
+        );
         if (!result.ok && result.errorResponse) {
           return result.errorResponse;
         }
-        return jsonResponse({
+        return respond({
           success: true,
           score: result.score ?? null,
           action: result.action || action,
         });
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "POST /api/recaptcha/assess", db);
       }
     }
 
@@ -1746,44 +2210,60 @@ export default {
     // POST /api/login - Validate credentials (+ optional TOTP) & issue session token
     // =========================================================================
     if (request.method === "POST" && url.pathname === "/api/login") {
+      const rateLimitErr = await enforceRateLimit(
+        request,
+        env.AUTH_RATE_LIMITER,
+        "login",
+        db
+      );
+      if (rateLimitErr) return rateLimitErr;
+
+      const { data: body, errorResponse: jsonErr } = await parseJsonBody(request, db);
+      if (jsonErr) return jsonErr;
+
       try {
-        const body = await request.json();
         const { username, password, totp_code, recaptcha_token } = body;
 
         if (!username || !password) {
-          return jsonResponse(
+          return respond(
             { error: "Username and password are required" },
             { status: 400 }
           );
         }
 
-        if (recaptcha_token) {
-          const recaptchaCheck = await verifyRecaptchaToken(
-            request,
-            env,
-            recaptcha_token,
-            ["login"]
+        if (String(password).length > MAX_PASSWORD_LENGTH) {
+          return respond(
+            { error: `Password must not exceed ${MAX_PASSWORD_LENGTH} characters` },
+            { status: 400 }
           );
-          if (!recaptchaCheck.ok && recaptchaCheck.errorResponse) {
-            return recaptchaCheck.errorResponse;
-          }
         }
 
-        await ensureSecurityTables(db);
+        // Enforce reCAPTCHA whenever RECAPTCHA_API_KEY or RECAPTCHA_SECRET_KEY is configured
+        const recaptchaCheck = await verifyRecaptchaToken(
+          request,
+          env,
+          recaptcha_token,
+          ["login"],
+          db
+        );
+        if (!recaptchaCheck.ok && recaptchaCheck.errorResponse) {
+          return recaptchaCheck.errorResponse;
+        }
+
         const user = await db
           .prepare("SELECT * FROM users WHERE username = ?")
-          .bind(username)
+          .bind(String(username).trim())
           .first();
 
         if (!user) {
-          return jsonResponse(
+          return respond(
             { error: "Invalid username or password" },
             { status: 401 }
           );
         }
 
         // Check if account is temporarily locked due to brute-force attempts
-        const lockoutResponse = checkAccountLockout(user);
+        const lockoutResponse = checkAccountLockout(user, db);
         if (lockoutResponse) return lockoutResponse;
 
         // Verify password against PBKDF2-SHA256 hash (or auto-migrate legacy plaintext password)
@@ -1791,7 +2271,7 @@ export default {
         if (!isPasswordValid) {
           const failInfo = await recordFailedLoginAttempt(db, user);
           if (failInfo && failInfo.locked) {
-            return jsonResponse(
+            return respond(
               {
                 error: "Too many failed login attempts. Account locked for 15 minutes.",
                 locked: true,
@@ -1800,7 +2280,7 @@ export default {
               { status: 429 }
             );
           }
-          return jsonResponse(
+          return respond(
             {
               error: "Invalid username or password",
               remaining_attempts: failInfo ? failInfo.remaining_attempts : undefined,
@@ -1812,7 +2292,7 @@ export default {
         // Enforce admin approval status before allowing login
         const accountStatus = user.status || "approved";
         if (accountStatus === "pending") {
-          return jsonResponse(
+          return respond(
             {
               error: "Your account is awaiting admin approval before you can sign in.",
               status: "pending",
@@ -1823,7 +2303,7 @@ export default {
           );
         }
         if (accountStatus !== "approved") {
-          return jsonResponse(
+          return respond(
             {
               error: "Your account request was not approved.",
               status: accountStatus,
@@ -1835,7 +2315,7 @@ export default {
         // If user has enrolled Microsoft/Yubico Authenticator TOTP, verify the 6-digit code
         if (user.totp_secret) {
           if (!totp_code) {
-            return jsonResponse(
+            return respond(
               { error: "6-digit Authenticator code required", requires_totp: true },
               { status: 401 }
             );
@@ -1844,7 +2324,7 @@ export default {
           if (!isValidTotp) {
             const failInfo = await recordFailedLoginAttempt(db, user);
             if (failInfo && failInfo.locked) {
-              return jsonResponse(
+              return respond(
                 {
                   error:
                     "Too many failed Authenticator code attempts. Account locked for 15 minutes.",
@@ -1854,7 +2334,7 @@ export default {
                 { status: 429 }
               );
             }
-            return jsonResponse(
+            return respond(
               {
                 error: "Invalid 6-digit Authenticator code",
                 remaining_attempts: failInfo ? failInfo.remaining_attempts : undefined,
@@ -1868,7 +2348,7 @@ export default {
         const session = await createUserSession(db, request, user.username);
 
         const adminFlag = isUserAdmin(user);
-        return jsonResponse({
+        return respond({
           success: true,
           token: session.token,
           expires_at: session.expires_at,
@@ -1878,7 +2358,7 @@ export default {
           status: accountStatus,
         });
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "POST /api/login", db);
       }
     }
 
@@ -1886,21 +2366,52 @@ export default {
     // POST /api/register - Request a new account (Requires Admin Approval)
     // =========================================================================
     if (request.method === "POST" && url.pathname === "/api/register") {
+      const rateLimitErr = await enforceRateLimit(
+        request,
+        env.AUTH_RATE_LIMITER,
+        "register",
+        db
+      );
+      if (rateLimitErr) return rateLimitErr;
+
+      const { data: body, errorResponse: jsonErr } = await parseJsonBody(request, db);
+      if (jsonErr) return jsonErr;
+
       try {
-        const body = await request.json();
         const { username, password, email, recaptcha_token } = body;
         const cleanUsername = String(username || "").trim();
 
         if (!cleanUsername || !password) {
-          return jsonResponse(
+          return respond(
             { error: "Username and password are required" },
             { status: 400 }
           );
         }
 
-        if (String(password).length < 8) {
-          return jsonResponse(
-            { error: "Password must be at least 8 characters long" },
+        if (!isValidUsernameFormat(cleanUsername)) {
+          return respond(
+            {
+              error:
+                "Username must be 2–32 characters and contain only letters, numbers, underscores, hyphens, or dots",
+            },
+            { status: 400 }
+          );
+        }
+
+        const pwStr = String(password);
+        if (pwStr.length < 8 || pwStr.length > MAX_PASSWORD_LENGTH) {
+          return respond(
+            {
+              error: `Password must be between 8 and ${MAX_PASSWORD_LENGTH} characters long`,
+            },
+            { status: 400 }
+          );
+        }
+
+        const cleanEmail = email ? String(email).trim() : null;
+        if (cleanEmail && !isValidEmailFormat(cleanEmail)) {
+          return respond(
+            { error: "Invalid email address format" },
             { status: 400 }
           );
         }
@@ -1910,14 +2421,12 @@ export default {
           request,
           env,
           recaptcha_token,
-          ["signup", "register"]
+          ["signup", "register"],
+          db
         );
         if (!recaptchaCheck.ok && recaptchaCheck.errorResponse) {
           return recaptchaCheck.errorResponse;
         }
-
-        await ensureOAuthTables(db);
-        await ensureSecurityTables(db);
 
         const existing = await db
           .prepare("SELECT username, status FROM users WHERE LOWER(username) = LOWER(?)")
@@ -1925,21 +2434,21 @@ export default {
           .first();
 
         if (existing) {
-          return jsonResponse(
+          return respond(
             { error: "That username is already registered or awaiting approval" },
             { status: 409 }
           );
         }
 
-        const passwordHash = await hashPassword(password);
+        const passwordHash = await hashPassword(pwStr);
         await db
           .prepare(
             "INSERT INTO users (username, password, email, role, status) VALUES (?, ?, ?, 'user', 'pending')"
           )
-          .bind(cleanUsername, passwordHash, email || null)
+          .bind(cleanUsername, passwordHash, cleanEmail)
           .run();
 
-        return jsonResponse(
+        return respond(
           {
             success: true,
             pending_approval: true,
@@ -1950,7 +2459,7 @@ export default {
           { status: 202 }
         );
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "POST /api/register", db);
       }
     }
 
@@ -1962,30 +2471,45 @@ export default {
       ((request.method === "GET" || request.method === "POST") &&
         url.pathname === "/api/oauth/options")
     ) {
+      const rateLimitErr = await enforceRateLimit(
+        request,
+        env.AUTH_RATE_LIMITER,
+        "oauth-options",
+        db
+      );
+      if (rateLimitErr) return rateLimitErr;
+
+      let requestedProvider = url.searchParams.get("provider");
+      let redirectUri = url.searchParams.get("redirect_uri");
+
+      if (request.method === "POST") {
+        const { data: body, errorResponse: jsonErr } = await parseJsonBody(
+          request,
+          db,
+          { optional: true }
+        );
+        if (jsonErr) return jsonErr;
+        requestedProvider = body.provider || requestedProvider;
+        redirectUri = body.redirect_uri || redirectUri;
+      }
+
       try {
-        await ensureOAuthTables(db);
-        let requestedProvider = url.searchParams.get("provider");
-        let redirectUri = url.searchParams.get("redirect_uri");
-
-        if (request.method === "POST") {
-          try {
-            const body = await request.json();
-            requestedProvider = body.provider || requestedProvider;
-            redirectUri = body.redirect_uri || redirectUri;
-          } catch {
-            // Optional JSON body
-          }
-        }
-
         const provider = requestedProvider
           ? String(requestedProvider).toLowerCase().trim()
           : "all";
 
         if (provider !== "all" && !SUPPORTED_OAUTH_PROVIDERS.includes(provider)) {
-          return jsonResponse(
+          return respond(
             {
               error: `Unsupported OAuth provider '${provider}'. Supported: ${SUPPORTED_OAUTH_PROVIDERS.join(", ")}`,
             },
+            { status: 400 }
+          );
+        }
+
+        if (redirectUri && String(redirectUri).length > 512) {
+          return respond(
+            { error: "redirect_uri exceeds maximum length" },
             { status: 400 }
           );
         }
@@ -1994,7 +2518,7 @@ export default {
         // Clean up expired CSRF states older than 15 minutes
         await db
           .prepare("DELETE FROM oauth_states WHERE created_at < ?")
-          .bind(nowMs - 15 * 60 * 1000)
+          .bind(nowMs - OAUTH_STATE_TTL_MS)
           .run();
 
         const state = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(24)));
@@ -2005,7 +2529,7 @@ export default {
           .bind(state, provider, redirectUri || null, nowMs)
           .run();
 
-        return jsonResponse({
+        return respond({
           state,
           providers: {
             github: {
@@ -2027,7 +2551,7 @@ export default {
           },
         });
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "OAuth options", db);
       }
     }
 
@@ -2035,41 +2559,69 @@ export default {
     // POST /api/oauth/login - Sign in via OAuth or create a 'pending' account
     // =========================================================================
     if (request.method === "POST" && url.pathname === "/api/oauth/login") {
+      const rateLimitErr = await enforceRateLimit(
+        request,
+        env.AUTH_RATE_LIMITER,
+        "oauth-login",
+        db
+      );
+      if (rateLimitErr) return rateLimitErr;
+
+      const { data: body, errorResponse: jsonErr } = await parseJsonBody(request, db);
+      if (jsonErr) return jsonErr;
+
       try {
-        await ensureOAuthTables(db);
-        const body = await request.json();
         let provider = String(body.provider || "").toLowerCase().trim();
 
-        // Verify one-time CSRF state nonce if supplied (and resolve provider from stateRow if recorded)
-        if (body.state) {
-          const stateRow = await db
-            .prepare("SELECT * FROM oauth_states WHERE state = ?")
-            .bind(body.state)
-            .first();
+        // Enforce one-time CSRF state nonce issued by /api/oauth/providers or /api/oauth/options
+        if (!body.state || typeof body.state !== "string") {
+          return respond(
+            { error: "Missing required OAuth CSRF state parameter" },
+            { status: 400 }
+          );
+        }
 
-          if (!stateRow) {
-            return jsonResponse(
-              { error: "Invalid or expired OAuth state parameter" },
-              { status: 401 }
+        const stateRow = await db
+          .prepare("SELECT * FROM oauth_states WHERE state = ?")
+          .bind(body.state)
+          .first();
+
+        if (!stateRow) {
+          return respond(
+            { error: "Invalid or expired OAuth state parameter" },
+            { status: 401 }
+          );
+        }
+
+        // Consume one-time state token immediately to prevent replay
+        await db
+          .prepare("DELETE FROM oauth_states WHERE state = ?")
+          .bind(body.state)
+          .run();
+
+        if (Date.now() - Number(stateRow.created_at) > OAUTH_STATE_TTL_MS) {
+          return respond(
+            { error: "OAuth state parameter has expired" },
+            { status: 401 }
+          );
+        }
+
+        if (
+          stateRow.provider &&
+          stateRow.provider !== "all" &&
+          SUPPORTED_OAUTH_PROVIDERS.includes(stateRow.provider)
+        ) {
+          if (provider && provider !== stateRow.provider) {
+            return respond(
+              { error: "OAuth provider does not match issued state parameter" },
+              { status: 400 }
             );
           }
-
-          if (
-            stateRow.provider &&
-            stateRow.provider !== "all" &&
-            SUPPORTED_OAUTH_PROVIDERS.includes(stateRow.provider)
-          ) {
-            provider = stateRow.provider;
-          }
-
-          await db
-            .prepare("DELETE FROM oauth_states WHERE state = ?")
-            .bind(body.state)
-            .run();
+          provider = stateRow.provider;
         }
 
         if (!SUPPORTED_OAUTH_PROVIDERS.includes(provider)) {
-          return jsonResponse(
+          return respond(
             {
               error: `Invalid or missing OAuth provider. Supported: ${SUPPORTED_OAUTH_PROVIDERS.join(", ")}`,
             },
@@ -2077,108 +2629,65 @@ export default {
           );
         }
 
-        let providerUserId = String(body.provider_user_id || body.sub || "").trim();
-        let email = body.email ? String(body.email).trim() : null;
-        let displayName = body.display_name || body.username || body.name || null;
-
-        // If a GitHub OAuth authorization code was provided, exchange it for the GitHub user profile
-        if (provider === "github" && body.code) {
-          const ghIdentity = await exchangeGitHubCode(
-            body.code,
-            body.redirect_uri,
+        // Identity claims MUST come strictly from server-side OAuth code exchange or verified OIDC JWT
+        let verifiedIdentity = null;
+        if (body.code) {
+          if (provider === "github") {
+            verifiedIdentity = await exchangeGitHubCode(
+              body.code,
+              body.redirect_uri,
+              env
+            );
+          } else if (provider === "google") {
+            verifiedIdentity = await exchangeGoogleCode(
+              body.code,
+              body.redirect_uri,
+              env
+            );
+          } else if (provider === "microsoft") {
+            verifiedIdentity = await exchangeMicrosoftCode(
+              body.code,
+              body.redirect_uri,
+              env
+            );
+          } else {
+            return respond(
+              { error: `Authorization code exchange is not supported for '${provider}'; provide a signed id_token` },
+              { status: 400 }
+            );
+          }
+        } else if (body.id_token) {
+          verifiedIdentity = await verifyAndDecodeIdToken(
+            body.id_token,
+            provider,
             env
           );
-          providerUserId = providerUserId || ghIdentity.provider_user_id;
-          email = email || ghIdentity.email;
-          displayName = displayName || ghIdentity.display_name;
-        }
-
-        // If a Google OAuth authorization code was provided, exchange it for the Google user profile
-        if (provider === "google" && body.code) {
-          const googleIdentity = await exchangeGoogleCode(
-            body.code,
-            body.redirect_uri,
-            env
-          );
-          providerUserId = providerUserId || googleIdentity.provider_user_id;
-          email = email || googleIdentity.email;
-          displayName = displayName || googleIdentity.display_name;
-        }
-
-        // If a Microsoft OAuth authorization code was provided, exchange it for the Microsoft user profile
-        if (provider === "microsoft" && body.code) {
-          const msIdentity = await exchangeMicrosoftCode(
-            body.code,
-            body.redirect_uri,
-            env
-          );
-          providerUserId = providerUserId || msIdentity.provider_user_id;
-          email = email || msIdentity.email;
-          displayName = displayName || msIdentity.display_name;
-        }
-
-        // If an OpenID Connect id_token JWT was provided (Google, Microsoft, Apple), decode & validate its claims
-        if (body.id_token) {
-          const tokenIdentity = decodeAndValidateIdToken(body.id_token, provider, env);
-          providerUserId = providerUserId || tokenIdentity.provider_user_id;
-          email = email || tokenIdentity.email;
-          displayName = displayName || tokenIdentity.display_name;
-        }
-
-        if (!email && providerUserId.includes("@")) {
-          email = providerUserId;
-        }
-        if (!providerUserId && email) {
-          providerUserId = email;
-        }
-
-        if (!providerUserId) {
-          return jsonResponse(
-            { error: "Missing OAuth identity (code, id_token, email, or provider_user_id)" },
+        } else {
+          return respond(
+            { error: "OAuth login requires an authorization code or signed OIDC id_token" },
             { status: 400 }
           );
         }
 
-        // 1. Check if this OAuth account is already linked to a user (by provider_user_id or email)
-        let existingOAuth = await db
+        const providerUserId = String(verifiedIdentity.provider_user_id || "").trim();
+        const email = verifiedIdentity.email ? String(verifiedIdentity.email).trim() : null;
+        const displayName = verifiedIdentity.display_name || null;
+
+        if (!providerUserId) {
+          return respond(
+            { error: "Verified OAuth identity did not contain a subject ID" },
+            { status: 401 }
+          );
+        }
+
+        // 1. Check if this OAuth account is already linked to a user by (provider, provider_user_id)
+        const existingOAuth = await db
           .prepare(
             `SELECT * FROM user_oauth_accounts
-             WHERE provider = ?
-               AND (
-                 LOWER(provider_user_id) = LOWER(?)
-                 OR (? IS NOT NULL AND email IS NOT NULL AND LOWER(email) = LOWER(?))
-                 OR (? IS NOT NULL AND LOWER(provider_user_id) = LOWER(?))
-               )`
+             WHERE provider = ? AND LOWER(provider_user_id) = LOWER(?)`
           )
-          .bind(provider, providerUserId, email, email, email, email)
+          .bind(provider, providerUserId)
           .first();
-
-        // Auto-link verified GitHub code login if the GitHub username matches an existing approved admin account (e.g. CharlieM312)
-        if (!existingOAuth && body.code && displayName) {
-          const matchingAdmin = await db
-            .prepare("SELECT * FROM users WHERE LOWER(username) = LOWER(?)")
-            .bind(displayName)
-            .first();
-
-          if (matchingAdmin && isUserAdmin(matchingAdmin)) {
-            await db
-              .prepare(
-                `INSERT INTO user_oauth_accounts (username, provider, provider_user_id, email, display_name)
-                 VALUES (?, ?, ?, ?, ?)
-                 ON CONFLICT(provider, provider_user_id) DO UPDATE SET username = excluded.username`
-              )
-              .bind(
-                matchingAdmin.username,
-                provider,
-                providerUserId,
-                email,
-                displayName
-              )
-              .run();
-
-            existingOAuth = { username: matchingAdmin.username };
-          }
-        }
 
         if (existingOAuth) {
           const user = await db
@@ -2187,15 +2696,15 @@ export default {
             .first();
 
           if (!user) {
-            return jsonResponse({ error: "Linked user account no longer exists" }, { status: 404 });
+            return respond({ error: "Linked user account no longer exists" }, { status: 404 });
           }
 
-          const lockoutResponse = checkAccountLockout(user);
+          const lockoutResponse = checkAccountLockout(user, db);
           if (lockoutResponse) return lockoutResponse;
 
           const accountStatus = user.status || "approved";
           if (accountStatus === "pending") {
-            return jsonResponse(
+            return respond(
               {
                 success: false,
                 pending_approval: true,
@@ -2208,7 +2717,7 @@ export default {
             );
           }
           if (accountStatus !== "approved") {
-            return jsonResponse(
+            return respond(
               {
                 success: false,
                 status: accountStatus,
@@ -2218,13 +2727,19 @@ export default {
             );
           }
 
-          // Optional: if the user also has Authenticator TOTP enabled on their account, verify it if required
-          if (user.totp_secret && body.totp_code) {
+          // Enforce Authenticator TOTP whenever enabled on the user's account
+          if (user.totp_secret) {
+            if (!body.totp_code) {
+              return respond(
+                { error: "6-digit Authenticator code required", requires_totp: true },
+                { status: 401 }
+              );
+            }
             const isValidTotp = await verifyTotp(user.totp_secret, body.totp_code);
             if (!isValidTotp) {
               const failInfo = await recordFailedLoginAttempt(db, user);
               if (failInfo && failInfo.locked) {
-                return jsonResponse(
+                return respond(
                   {
                     error:
                       "Too many failed Authenticator code attempts. Account locked for 15 minutes.",
@@ -2234,8 +2749,11 @@ export default {
                   { status: 429 }
                 );
               }
-              return jsonResponse(
-                { error: "Invalid 6-digit Authenticator code" },
+              return respond(
+                {
+                  error: "Invalid 6-digit Authenticator code",
+                  remaining_attempts: failInfo ? failInfo.remaining_attempts : undefined,
+                },
                 { status: 401 }
               );
             }
@@ -2245,7 +2763,7 @@ export default {
           const session = await createUserSession(db, request, user.username);
 
           const adminFlag = isUserAdmin(user);
-          return jsonResponse({
+          return respond({
             success: true,
             token: session.token,
             expires_at: session.expires_at,
@@ -2257,28 +2775,27 @@ export default {
           });
         }
 
-        // 2. New OAuth user: create a 'pending' user in `users` awaiting admin approval!
+        // 2. New OAuth user: create a 'pending' user in `users` awaiting admin approval
         const candidateUsername = await resolveUniqueUsername(
           db,
           body.username || displayName || email || `${provider}_user`
         );
 
-        await db
-          .prepare(
-            "INSERT INTO users (username, password, email, role, status) VALUES (?, '', ?, 'user', 'pending')"
-          )
-          .bind(candidateUsername, email)
-          .run();
+        await db.batch([
+          db
+            .prepare(
+              "INSERT INTO users (username, password, email, role, status) VALUES (?, '', ?, 'user', 'pending')"
+            )
+            .bind(candidateUsername, email),
+          db
+            .prepare(
+              `INSERT INTO user_oauth_accounts (username, provider, provider_user_id, email, display_name)
+               VALUES (?, ?, ?, ?, ?)`
+            )
+            .bind(candidateUsername, provider, providerUserId, email, displayName),
+        ]);
 
-        await db
-          .prepare(
-            `INSERT INTO user_oauth_accounts (username, provider, provider_user_id, email, display_name)
-             VALUES (?, ?, ?, ?, ?)`
-          )
-          .bind(candidateUsername, provider, providerUserId, email, displayName)
-          .run();
-
-        return jsonResponse(
+        return respond(
           {
             success: false,
             pending_approval: true,
@@ -2291,7 +2808,7 @@ export default {
           { status: 202 }
         );
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "POST /api/oauth/login", db);
       }
     }
 
@@ -2302,25 +2819,30 @@ export default {
       (request.method === "POST" || request.method === "DELETE") &&
       url.pathname === "/api/oauth/link"
     ) {
-      const { user, errorResponse } = await authenticateRequest(request, env, db);
+      const { user, errorResponse } = await authenticateRequest(
+        request,
+        env,
+        db,
+        ctx,
+        "account:write"
+      );
       if (errorResponse) return errorResponse;
       if (!user.username) {
-        return jsonResponse(
+        return respond(
           { error: "Please sign in with a user account to link OAuth providers" },
           { status: 400 }
         );
       }
 
       try {
-        await ensureOAuthTables(db);
-
         if (request.method === "DELETE") {
-          let body = {};
-          try {
-            body = await request.json();
-          } catch {
-            // Optional JSON body
-          }
+          const { data: body, errorResponse: jsonErr } = await parseJsonBody(
+            request,
+            db,
+            { optional: true }
+          );
+          if (jsonErr) return jsonErr;
+
           const provider = String(
             url.searchParams.get("provider") || body.provider || ""
           )
@@ -2339,46 +2861,72 @@ export default {
               .bind(user.username, provider)
               .run();
           } else {
-            return jsonResponse(
+            return respond(
               { error: "Specify provider or id to unlink" },
               { status: 400 }
             );
           }
 
           const updatedAccounts = await getUserOAuthAccounts(db, user.username);
-          return jsonResponse({
+          return respond({
             success: true,
             oauth_accounts: updatedAccounts,
           });
         }
 
-        // POST /api/oauth/link - Link an OAuth provider to the signed-in user
-        const body = await request.json();
+        // POST /api/oauth/link - Link a verified OAuth provider to the signed-in user
+        const { data: body, errorResponse: jsonErr } = await parseJsonBody(request, db);
+        if (jsonErr) return jsonErr;
+
         let provider = String(body.provider || "").toLowerCase().trim();
 
-        if (body.state) {
-          const stateRow = await db
-            .prepare("SELECT * FROM oauth_states WHERE state = ?")
-            .bind(body.state)
-            .first();
+        if (!body.state || typeof body.state !== "string") {
+          return respond(
+            { error: "Missing required OAuth CSRF state parameter" },
+            { status: 400 }
+          );
+        }
 
-          if (
-            stateRow &&
-            stateRow.provider &&
-            stateRow.provider !== "all" &&
-            SUPPORTED_OAUTH_PROVIDERS.includes(stateRow.provider)
-          ) {
-            provider = stateRow.provider;
+        const stateRow = await db
+          .prepare("SELECT * FROM oauth_states WHERE state = ?")
+          .bind(body.state)
+          .first();
+
+        if (!stateRow) {
+          return respond(
+            { error: "Invalid or expired OAuth state parameter" },
+            { status: 401 }
+          );
+        }
+
+        await db
+          .prepare("DELETE FROM oauth_states WHERE state = ?")
+          .bind(body.state)
+          .run();
+
+        if (Date.now() - Number(stateRow.created_at) > OAUTH_STATE_TTL_MS) {
+          return respond(
+            { error: "OAuth state parameter has expired" },
+            { status: 401 }
+          );
+        }
+
+        if (
+          stateRow.provider &&
+          stateRow.provider !== "all" &&
+          SUPPORTED_OAUTH_PROVIDERS.includes(stateRow.provider)
+        ) {
+          if (provider && provider !== stateRow.provider) {
+            return respond(
+              { error: "OAuth provider does not match issued state parameter" },
+              { status: 400 }
+            );
           }
-
-          await db
-            .prepare("DELETE FROM oauth_states WHERE state = ?")
-            .bind(body.state)
-            .run();
+          provider = stateRow.provider;
         }
 
         if (!SUPPORTED_OAUTH_PROVIDERS.includes(provider)) {
-          return jsonResponse(
+          return respond(
             {
               error: `Unsupported OAuth provider. Supported: ${SUPPORTED_OAUTH_PROVIDERS.join(", ")}`,
             },
@@ -2386,61 +2934,68 @@ export default {
           );
         }
 
-        let providerUserId = String(body.provider_user_id || body.sub || "").trim();
-        let email = body.email ? String(body.email).trim() : null;
-        let displayName = body.display_name || body.name || null;
-
-        if (provider === "github" && body.code) {
-          const ghIdentity = await exchangeGitHubCode(
-            body.code,
-            body.redirect_uri,
+        let verifiedIdentity = null;
+        if (body.code) {
+          if (provider === "github") {
+            verifiedIdentity = await exchangeGitHubCode(
+              body.code,
+              body.redirect_uri,
+              env
+            );
+          } else if (provider === "google") {
+            verifiedIdentity = await exchangeGoogleCode(
+              body.code,
+              body.redirect_uri,
+              env
+            );
+          } else if (provider === "microsoft") {
+            verifiedIdentity = await exchangeMicrosoftCode(
+              body.code,
+              body.redirect_uri,
+              env
+            );
+          } else {
+            return respond(
+              { error: `Authorization code exchange is not supported for '${provider}'; provide a signed id_token` },
+              { status: 400 }
+            );
+          }
+        } else if (body.id_token) {
+          verifiedIdentity = await verifyAndDecodeIdToken(
+            body.id_token,
+            provider,
             env
           );
-          providerUserId = providerUserId || ghIdentity.provider_user_id;
-          email = email || ghIdentity.email;
-          displayName = displayName || ghIdentity.display_name;
-        }
-
-        if (provider === "google" && body.code) {
-          const googleIdentity = await exchangeGoogleCode(
-            body.code,
-            body.redirect_uri,
-            env
+        } else {
+          return respond(
+            { error: "OAuth linking requires an authorization code or signed OIDC id_token" },
+            { status: 400 }
           );
-          providerUserId = providerUserId || googleIdentity.provider_user_id;
-          email = email || googleIdentity.email;
-          displayName = displayName || googleIdentity.display_name;
         }
 
-        if (provider === "microsoft" && body.code) {
-          const msIdentity = await exchangeMicrosoftCode(
-            body.code,
-            body.redirect_uri,
-            env
-          );
-          providerUserId = providerUserId || msIdentity.provider_user_id;
-          email = email || msIdentity.email;
-          displayName = displayName || msIdentity.display_name;
-        }
-
-        if (body.id_token) {
-          const tokenIdentity = decodeAndValidateIdToken(body.id_token, provider, env);
-          providerUserId = providerUserId || tokenIdentity.provider_user_id;
-          email = email || tokenIdentity.email;
-          displayName = displayName || tokenIdentity.display_name;
-        }
-
-        if (!email && providerUserId.includes("@")) {
-          email = providerUserId;
-        }
-        if (!providerUserId && email) {
-          providerUserId = email;
-        }
+        const providerUserId = String(verifiedIdentity.provider_user_id || "").trim();
+        const email = verifiedIdentity.email ? String(verifiedIdentity.email).trim() : null;
+        const displayName = verifiedIdentity.display_name || null;
 
         if (!providerUserId) {
-          return jsonResponse(
-            { error: "Missing required field: code, id_token, email, or provider_user_id" },
-            { status: 400 }
+          return respond(
+            { error: "Verified OAuth identity did not contain a subject ID" },
+            { status: 401 }
+          );
+        }
+
+        // Prevent hijacking an OAuth identity already linked to a different user
+        const existingLink = await db
+          .prepare(
+            "SELECT username FROM user_oauth_accounts WHERE provider = ? AND provider_user_id = ?"
+          )
+          .bind(provider, providerUserId)
+          .first();
+
+        if (existingLink && existingLink.username !== user.username) {
+          return respond(
+            { error: `This ${provider} account is already linked to another user` },
+            { status: 409 }
           );
         }
 
@@ -2458,7 +3013,6 @@ export default {
             `INSERT INTO user_oauth_accounts (username, provider, provider_user_id, email, display_name)
              VALUES (?, ?, ?, ?, ?)
              ON CONFLICT(provider, provider_user_id) DO UPDATE SET
-               username = excluded.username,
                email = COALESCE(excluded.email, user_oauth_accounts.email),
                display_name = COALESCE(excluded.display_name, user_oauth_accounts.display_name)`
           )
@@ -2466,12 +3020,12 @@ export default {
           .run();
 
         const updatedAccounts = await getUserOAuthAccounts(db, user.username);
-        return jsonResponse({
+        return respond({
           success: true,
           oauth_accounts: updatedAccounts,
         });
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "OAuth link", db);
       }
     }
 
@@ -2482,21 +3036,32 @@ export default {
       url.pathname === "/api/admin/users" ||
       url.pathname.startsWith("/api/admin/users/")
     ) {
-      const { user, errorResponse } = await authenticateRequest(request, env, db);
+      const { user, errorResponse } = await authenticateRequest(
+        request,
+        env,
+        db,
+        ctx,
+        "admin"
+      );
       if (errorResponse) return errorResponse;
       if (!isUserAdmin(user)) {
-        return jsonResponse(
+        return respond(
           { error: "Forbidden: Administrator privileges required" },
           { status: 403 }
         );
       }
 
       try {
-        await ensureOAuthTables(db);
-
         // 1. GET /api/admin/users - List all users & pending requests
         if (request.method === "GET") {
           const statusFilter = url.searchParams.get("status");
+          if (statusFilter && !["pending", "approved", "rejected"].includes(statusFilter)) {
+            return respond(
+              { error: "Invalid status filter. Must be 'pending', 'approved', or 'rejected'" },
+              { status: 400 }
+            );
+          }
+
           let query =
             "SELECT id, username, email, role, status, totp_secret, created_at FROM users";
           const params = [];
@@ -2507,16 +3072,12 @@ export default {
           query +=
             " ORDER BY CASE WHEN status = 'pending' THEN 0 WHEN status = 'approved' THEN 1 ELSE 2 END, created_at DESC";
 
-          const { results: userRows } = await db
-            .prepare(query)
-            .bind(...params)
-            .all();
-
-          const { results: oauthRows } = await db
-            .prepare(
+          const [{ results: userRows }, { results: oauthRows }] = await db.batch([
+            db.prepare(query).bind(...params),
+            db.prepare(
               "SELECT id, username, provider, provider_user_id, email, display_name, created_at FROM user_oauth_accounts"
-            )
-            .all();
+            ),
+          ]);
 
           const oauthByUser = new Map();
           for (const row of oauthRows || []) {
@@ -2545,7 +3106,7 @@ export default {
 
           const pendingCount = formattedUsers.filter((u) => u.status === "pending").length;
 
-          return jsonResponse({
+          return respond({
             pending_count: pendingCount,
             total_count: formattedUsers.length,
             users: formattedUsers,
@@ -2557,11 +3118,13 @@ export default {
           const pathUsername = url.pathname.startsWith("/api/admin/users/")
             ? decodeURIComponent(url.pathname.slice("/api/admin/users/".length))
             : null;
-          const body = await request.json();
+          const { data: body, errorResponse: jsonErr } = await parseJsonBody(request, db);
+          if (jsonErr) return jsonErr;
+
           const targetUsername = pathUsername || body.username;
 
           if (!targetUsername) {
-            return jsonResponse(
+            return respond(
               { error: "Missing required field: username" },
               { status: 400 }
             );
@@ -2573,12 +3136,12 @@ export default {
             .first();
 
           if (!existingUser) {
-            return jsonResponse({ error: "User not found" }, { status: 404 });
+            return respond({ error: "User not found" }, { status: 404 });
           }
 
           const nextStatus = body.status || existingUser.status || "approved";
           if (!["pending", "approved", "rejected"].includes(nextStatus)) {
-            return jsonResponse(
+            return respond(
               { error: "Invalid status. Must be 'approved', 'pending', or 'rejected'" },
               { status: 400 }
             );
@@ -2586,7 +3149,7 @@ export default {
 
           const nextRole = body.role || existingUser.role || "user";
           if (!["admin", "user"].includes(nextRole)) {
-            return jsonResponse(
+            return respond(
               { error: "Invalid role. Must be 'admin' or 'user'" },
               { status: 400 }
             );
@@ -2596,20 +3159,21 @@ export default {
           const nextSessionToken =
             nextStatus === "approved" ? existingUser.session_token : null;
 
-          await ensureSecurityTables(db);
-          await db
-            .prepare(
-              "UPDATE users SET status = ?, role = ?, session_token = ?, failed_login_attempts = 0, locked_until = NULL WHERE username = ?"
-            )
-            .bind(nextStatus, nextRole, nextSessionToken, targetUsername)
-            .run();
-
+          const updateBatch = [
+            db
+              .prepare(
+                "UPDATE users SET status = ?, role = ?, session_token = ?, failed_login_attempts = 0, locked_until = NULL WHERE username = ?"
+              )
+              .bind(nextStatus, nextRole, nextSessionToken, targetUsername),
+          ];
           if (nextStatus !== "approved") {
-            await db
-              .prepare("DELETE FROM user_sessions WHERE username = ?")
-              .bind(targetUsername)
-              .run();
+            updateBatch.push(
+              db
+                .prepare("DELETE FROM user_sessions WHERE username = ?")
+                .bind(targetUsername)
+            );
           }
+          await db.batch(updateBatch);
 
           let finalUsername = targetUsername;
           if (body.new_username && String(body.new_username).trim() !== targetUsername) {
@@ -2619,7 +3183,7 @@ export default {
               body.new_username
             );
             if (renameResult.error) {
-              return jsonResponse(
+              return respond(
                 { error: renameResult.error },
                 { status: renameResult.status || 400 }
               );
@@ -2630,7 +3194,7 @@ export default {
             );
           }
 
-          return jsonResponse({
+          return respond({
             success: true,
             old_username: targetUsername,
             username: finalUsername,
@@ -2644,62 +3208,53 @@ export default {
           const pathUsername = url.pathname.startsWith("/api/admin/users/")
             ? decodeURIComponent(url.pathname.slice("/api/admin/users/".length))
             : null;
-          let body = {};
-          try {
-            body = await request.json();
-          } catch {
-            // Optional JSON body
-          }
+          const { data: body, errorResponse: jsonErr } = await parseJsonBody(
+            request,
+            db,
+            { optional: true }
+          );
+          if (jsonErr) return jsonErr;
+
           const targetUsername =
             pathUsername || url.searchParams.get("username") || body.username;
 
           if (!targetUsername) {
-            return jsonResponse(
+            return respond(
               { error: "Missing required field: username" },
               { status: 400 }
             );
           }
 
           if (user.username && targetUsername.toLowerCase() === user.username.toLowerCase()) {
-            return jsonResponse(
+            return respond(
               { error: "You cannot delete your own active admin account" },
               { status: 400 }
             );
           }
 
-          await ensureSecurityTables(db);
-          await db
-            .prepare("DELETE FROM user_sessions WHERE username = ?")
-            .bind(targetUsername)
-            .run();
-          await db
-            .prepare("DELETE FROM user_api_keys WHERE username = ?")
-            .bind(targetUsername)
-            .run();
-          await db
-            .prepare("DELETE FROM user_oauth_accounts WHERE username = ?")
-            .bind(targetUsername)
-            .run();
-          await db
-            .prepare("DELETE FROM user_passkeys WHERE username = ?")
-            .bind(targetUsername)
-            .run();
-          const info = await db
-            .prepare("DELETE FROM users WHERE username = ?")
-            .bind(targetUsername)
-            .run();
+          const batchResults = await db.batch([
+            db.prepare("DELETE FROM user_sessions WHERE username = ?").bind(targetUsername),
+            db.prepare("DELETE FROM user_api_keys WHERE username = ?").bind(targetUsername),
+            db.prepare("DELETE FROM user_oauth_accounts WHERE username = ?").bind(targetUsername),
+            db.prepare("DELETE FROM user_passkeys WHERE username = ?").bind(targetUsername),
+            db.prepare("DELETE FROM airport_visits WHERE username = ?").bind(targetUsername),
+            db.prepare("DELETE FROM users WHERE username = ?").bind(targetUsername),
+          ]);
 
-          if (info.meta.changes === 0) {
-            return jsonResponse({ error: "User not found" }, { status: 404 });
+          const userDeleteRes = batchResults[batchResults.length - 1];
+          if ((userDeleteRes?.meta?.changes || 0) === 0) {
+            return respond({ error: "User not found" }, { status: 404 });
           }
 
-          return jsonResponse({
+          ctx.waitUntil(invalidateVisitCaches(cache, url.origin, [targetUsername]));
+
+          return respond({
             success: true,
             deleted: targetUsername,
           });
         }
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "Admin users", db);
       }
     }
 
@@ -2710,17 +3265,25 @@ export default {
       (request.method === "PATCH" || request.method === "PUT") &&
       (url.pathname === "/api/user/username" || url.pathname === "/api/user")
     ) {
-      const { user, errorResponse } = await authenticateRequest(request, env, db);
+      const { user, errorResponse } = await authenticateRequest(
+        request,
+        env,
+        db,
+        ctx,
+        "account:write"
+      );
       if (errorResponse) return errorResponse;
       if (!user.username) {
-        return jsonResponse(
+        return respond(
           { error: "Please sign in with a user account to edit your username" },
           { status: 400 }
         );
       }
 
+      const { data: body, errorResponse: jsonErr } = await parseJsonBody(request, db);
+      if (jsonErr) return jsonErr;
+
       try {
-        const body = await request.json();
         const requestedUsername = body.new_username || body.username;
 
         const renameResult = await renameUsernameInDb(
@@ -2729,7 +3292,7 @@ export default {
           requestedUsername
         );
         if (renameResult.error) {
-          return jsonResponse(
+          return respond(
             { error: renameResult.error },
             { status: renameResult.status || 400 }
           );
@@ -2744,13 +3307,13 @@ export default {
           );
         }
 
-        return jsonResponse({
+        return respond({
           success: true,
           old_username: user.username,
           username: renameResult.username,
         });
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "PATCH /api/user/username", db);
       }
     }
 
@@ -2763,23 +3326,33 @@ export default {
         request.method === "POST") &&
       url.pathname === "/api/user/password"
     ) {
-      const { user, errorResponse } = await authenticateRequest(request, env, db);
+      const { user, errorResponse } = await authenticateRequest(
+        request,
+        env,
+        db,
+        ctx,
+        "account:write"
+      );
       if (errorResponse) return errorResponse;
       if (!user.username) {
-        return jsonResponse(
+        return respond(
           { error: "Please sign in with a user account to change your password" },
           { status: 400 }
         );
       }
 
-      try {
-        const body = await request.json();
-        const currentPassword = body.current_password || "";
-        const newPassword = body.new_password || body.password || "";
+      const { data: body, errorResponse: jsonErr } = await parseJsonBody(request, db);
+      if (jsonErr) return jsonErr;
 
-        if (!newPassword || String(newPassword).length < 8) {
-          return jsonResponse(
-            { error: "New password must be at least 8 characters long" },
+      try {
+        const currentPassword = body.current_password || "";
+        const newPassword = String(body.new_password || body.password || "");
+
+        if (newPassword.length < 8 || newPassword.length > MAX_PASSWORD_LENGTH) {
+          return respond(
+            {
+              error: `New password must be between 8 and ${MAX_PASSWORD_LENGTH} characters long`,
+            },
             { status: 400 }
           );
         }
@@ -2790,13 +3363,13 @@ export default {
           .first();
 
         if (!userRow) {
-          return jsonResponse({ error: "User not found" }, { status: 404 });
+          return respond({ error: "User not found" }, { status: 404 });
         }
 
         // If user already has a password set, verify current_password before changing
         if (userRow.password && String(userRow.password).length > 0) {
           if (!currentPassword) {
-            return jsonResponse(
+            return respond(
               { error: "Current password is required to change your password" },
               { status: 400 }
             );
@@ -2807,7 +3380,7 @@ export default {
             currentPassword
           );
           if (!validCurrent) {
-            return jsonResponse(
+            return respond(
               { error: "Current password is incorrect" },
               { status: 401 }
             );
@@ -2822,7 +3395,6 @@ export default {
 
         // Optionally revoke all other sessions if revoke_other_sessions is requested
         if (body.revoke_other_sessions && user.currentSessionToken) {
-          await ensureSecurityTables(db);
           await db
             .prepare(
               "DELETE FROM user_sessions WHERE username = ? AND token != ?"
@@ -2831,13 +3403,13 @@ export default {
             .run();
         }
 
-        return jsonResponse({
+        return respond({
           success: true,
           has_password: true,
           message: "Password updated and hashed with PBKDF2-SHA256.",
         });
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "PATCH /api/user/password", db);
       }
     }
 
@@ -2845,17 +3417,23 @@ export default {
     // GET & DELETE /api/sessions - Multi-Device Active Sessions Manager (Protected)
     // =========================================================================
     if (
-      url.pathname === "/api/sessions" ||
-      url.pathname.startsWith("/api/sessions/")
+      (request.method === "GET" || request.method === "DELETE") &&
+      (url.pathname === "/api/sessions" || url.pathname.startsWith("/api/sessions/"))
     ) {
-      const { user, errorResponse } = await authenticateRequest(request, env, db);
+      const requiredScope = request.method === "GET" ? "account:read" : "account:write";
+      const { user, errorResponse } = await authenticateRequest(
+        request,
+        env,
+        db,
+        ctx,
+        requiredScope
+      );
       if (errorResponse) return errorResponse;
       if (!user.username) {
-        return jsonResponse({ sessions: [] });
+        return respond({ sessions: [] });
       }
 
       try {
-        await ensureSecurityTables(db);
         const nowMs = Date.now();
 
         if (request.method === "GET") {
@@ -2883,7 +3461,7 @@ export default {
             ),
           }));
 
-          return jsonResponse({
+          return respond({
             username: user.username,
             sessions,
           });
@@ -2893,12 +3471,12 @@ export default {
           const pathId = url.pathname.startsWith("/api/sessions/")
             ? url.pathname.slice("/api/sessions/".length)
             : null;
-          let body = {};
-          try {
-            body = await request.json();
-          } catch {
-            // Optional JSON body
-          }
+          const { data: body, errorResponse: jsonErr } = await parseJsonBody(
+            request,
+            db,
+            { optional: true }
+          );
+          if (jsonErr) return jsonErr;
 
           const allOthers =
             url.searchParams.get("all_others") === "true" ||
@@ -2919,31 +3497,32 @@ export default {
                 .bind(user.username)
                 .run();
             }
-            return jsonResponse({
+            return respond({
               success: true,
               revoked: "all_others",
             });
           }
 
-          if (!sessionId) {
-            return jsonResponse(
-              { error: "Specify session id or all_others=true to revoke" },
+          const numericId = Number(sessionId);
+          if (!sessionId || !Number.isInteger(numericId) || numericId <= 0) {
+            return respond(
+              { error: "Specify a valid session id or all_others=true to revoke" },
               { status: 400 }
             );
           }
 
           await db
             .prepare("DELETE FROM user_sessions WHERE username = ? AND id = ?")
-            .bind(user.username, sessionId)
+            .bind(user.username, numericId)
             .run();
 
-          return jsonResponse({
+          return respond({
             success: true,
-            revoked_id: Number(sessionId),
+            revoked_id: numericId,
           });
         }
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "Sessions", db);
       }
     }
 
@@ -2951,26 +3530,34 @@ export default {
     // GET, POST & DELETE /api/api-keys - Personal Access Tokens / API Keys (Protected)
     // =========================================================================
     if (
-      url.pathname === "/api/api-keys" ||
-      url.pathname.startsWith("/api/api-keys/")
+      (request.method === "GET" ||
+        request.method === "POST" ||
+        request.method === "DELETE") &&
+      (url.pathname === "/api/api-keys" || url.pathname.startsWith("/api/api-keys/"))
     ) {
-      const { user, errorResponse } = await authenticateRequest(request, env, db);
+      const requiredScope = request.method === "GET" ? "account:read" : "account:write";
+      const { user, errorResponse } = await authenticateRequest(
+        request,
+        env,
+        db,
+        ctx,
+        requiredScope
+      );
       if (errorResponse) return errorResponse;
       if (!user.username) {
-        return jsonResponse(
+        return respond(
           { error: "Please sign in with a user account to manage API keys" },
           { status: 400 }
         );
       }
 
       try {
-        await ensureSecurityTables(db);
         const nowMs = Date.now();
 
         if (request.method === "GET") {
           const { results } = await db
             .prepare(
-              "SELECT id, label, key_prefix, created_at, last_used_at, expires_at FROM user_api_keys WHERE username = ? ORDER BY id DESC"
+              "SELECT id, label, key_prefix, scopes, created_at, last_used_at, expires_at FROM user_api_keys WHERE username = ? ORDER BY id DESC"
             )
             .bind(user.username)
             .all();
@@ -2979,44 +3566,90 @@ export default {
             id: k.id,
             label: k.label,
             key_prefix: k.key_prefix,
+            scopes: parseApiKeyScopes(k.scopes),
             created_at: k.created_at,
             last_used_at: k.last_used_at || null,
             expires_at: k.expires_at || null,
             expired: Boolean(k.expires_at && Number(k.expires_at) < nowMs),
           }));
 
-          return jsonResponse({
+          return respond({
             username: user.username,
             api_keys: apiKeys,
           });
         }
 
         if (request.method === "POST") {
-          const body = await request.json();
+          const { data: body, errorResponse: jsonErr } = await parseJsonBody(request, db);
+          if (jsonErr) return jsonErr;
+
           const label = String(body.label || "Personal Access Token").trim();
-          const expiresInDays = body.expires_in_days
-            ? parseInt(body.expires_in_days, 10)
+          if (!label || label.length > MAX_LABEL_LENGTH) {
+            return respond(
+              { error: `API key label must be between 1 and ${MAX_LABEL_LENGTH} characters` },
+              { status: 400 }
+            );
+          }
+
+          let requestedScopes = [...DEFAULT_API_KEY_SCOPES];
+          if (body.scopes !== undefined) {
+            const rawList = Array.isArray(body.scopes)
+              ? body.scopes
+              : String(body.scopes).split(",");
+            const normalized = [
+              ...new Set(rawList.map((s) => String(s || "").trim().toLowerCase()).filter(Boolean)),
+            ];
+            if (
+              normalized.length === 0 ||
+              normalized.some((s) => !VALID_API_KEY_SCOPES.includes(s))
+            ) {
+              return respond(
+                {
+                  error: `Invalid API key scopes. Allowed scopes: ${VALID_API_KEY_SCOPES.join(", ")}`,
+                },
+                { status: 400 }
+              );
+            }
+            if (normalized.includes("admin") && !isUserAdmin(user)) {
+              return respond(
+                { error: "Forbidden: Only administrators can create API keys with 'admin' scope" },
+                { status: 403 }
+              );
+            }
+            requestedScopes = normalized;
+          }
+
+          const expiresInDays =
+            body.expires_in_days != null ? parseInt(body.expires_in_days, 10) : null;
+          if (
+            body.expires_in_days != null &&
+            (!Number.isFinite(expiresInDays) || expiresInDays <= 0 || expiresInDays > 3650)
+          ) {
+            return respond(
+              { error: "expires_in_days must be between 1 and 3650" },
+              { status: 400 }
+            );
+          }
+          const expiresAt = expiresInDays
+            ? nowMs + expiresInDays * 24 * 60 * 60 * 1000
             : null;
-          const expiresAt =
-            expiresInDays && Number.isFinite(expiresInDays) && expiresInDays > 0
-              ? nowMs + expiresInDays * 24 * 60 * 60 * 1000
-              : null;
 
           const rawKey = `atk_${bytesToBase64Url(
             crypto.getRandomValues(new Uint8Array(32))
           )}`;
           const keyPrefix = `${rawKey.slice(0, 12)}...`;
           const keyHash = await sha256Hex(rawKey);
+          const scopesStr = requestedScopes.join(",");
 
           const info = await db
             .prepare(
-              `INSERT INTO user_api_keys (username, label, key_prefix, key_hash, expires_at)
-               VALUES (?, ?, ?, ?, ?)`
+              `INSERT INTO user_api_keys (username, label, key_prefix, key_hash, scopes, expires_at)
+               VALUES (?, ?, ?, ?, ?, ?)`
             )
-            .bind(user.username, label, keyPrefix, keyHash, expiresAt)
+            .bind(user.username, label, keyPrefix, keyHash, scopesStr, expiresAt)
             .run();
 
-          return jsonResponse(
+          return respond(
             {
               success: true,
               api_key: rawKey,
@@ -3024,6 +3657,7 @@ export default {
                 id: info.meta?.last_row_id || null,
                 label,
                 key_prefix: keyPrefix,
+                scopes: requestedScopes,
                 expires_at: expiresAt,
               },
               message:
@@ -3037,33 +3671,35 @@ export default {
           const pathId = url.pathname.startsWith("/api/api-keys/")
             ? url.pathname.slice("/api/api-keys/".length)
             : null;
-          let body = {};
-          try {
-            body = await request.json();
-          } catch {
-            // Optional JSON body
-          }
-          const keyId = pathId || url.searchParams.get("id") || body.id;
+          const { data: body, errorResponse: jsonErr } = await parseJsonBody(
+            request,
+            db,
+            { optional: true }
+          );
+          if (jsonErr) return jsonErr;
 
-          if (!keyId) {
-            return jsonResponse(
-              { error: "Missing required field: id" },
+          const keyId = pathId || url.searchParams.get("id") || body.id;
+          const numericId = Number(keyId);
+
+          if (!keyId || !Number.isInteger(numericId) || numericId <= 0) {
+            return respond(
+              { error: "Missing or invalid required field: id" },
               { status: 400 }
             );
           }
 
           await db
             .prepare("DELETE FROM user_api_keys WHERE username = ? AND id = ?")
-            .bind(user.username, keyId)
+            .bind(user.username, numericId)
             .run();
 
-          return jsonResponse({
+          return respond({
             success: true,
-            revoked_id: Number(keyId),
+            revoked_id: numericId,
           });
         }
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "API keys", db);
       }
     }
 
@@ -3075,25 +3711,18 @@ export default {
         const authHeader = request.headers.get("Authorization");
         if (authHeader && authHeader.startsWith("Bearer ")) {
           const token = authHeader.slice("Bearer ".length).trim();
-          if (token) {
-            try {
-              await ensureSecurityTables(db);
-              await db
-                .prepare("DELETE FROM user_sessions WHERE token = ?")
-                .bind(token)
-                .run();
-            } catch {
-              // Ignore if user_sessions not initialized
-            }
-            await db
-              .prepare("UPDATE users SET session_token = NULL WHERE session_token = ?")
-              .bind(token)
-              .run();
+          if (token && !token.startsWith("atk_")) {
+            await db.batch([
+              db.prepare("DELETE FROM user_sessions WHERE token = ?").bind(token),
+              db
+                .prepare("UPDATE users SET session_token = NULL WHERE session_token = ?")
+                .bind(token),
+            ]);
           }
         }
-        return jsonResponse({ success: true });
+        return respond({ success: true });
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "POST /api/logout", db);
       }
     }
 
@@ -3101,21 +3730,26 @@ export default {
     // GET /api/2fa/status - Check enabled 2FA methods & passkeys for current user (Protected)
     // =========================================================================
     if (request.method === "GET" && url.pathname === "/api/2fa/status") {
-      const { user, errorResponse } = await authenticateRequest(request, env, db);
+      const { user, errorResponse } = await authenticateRequest(
+        request,
+        env,
+        db,
+        ctx,
+        "account:read"
+      );
       if (errorResponse) return errorResponse;
       if (!user.username) {
-        return jsonResponse({ totp_enabled: false, webauthn_enabled: false, passkeys: [] });
+        return respond({ totp_enabled: false, webauthn_enabled: false, passkeys: [] });
       }
 
       try {
-        // Reuse the `user` row already fetched by `authenticateRequest`, and fetch passkeys & OAuth links concurrently
         const [passkeys, oauthAccounts] = await Promise.all([
           getUserPasskeys(db, user.username),
           getUserOAuthAccounts(db, user.username),
         ]);
         const adminFlag = isUserAdmin(user);
 
-        return jsonResponse({
+        return respond({
           username: user.username,
           role: adminFlag ? "admin" : user.role || "user",
           is_admin: adminFlag,
@@ -3133,7 +3767,7 @@ export default {
           oauth_accounts: oauthAccounts,
         });
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "GET /api/2fa/status", db);
       }
     }
 
@@ -3141,10 +3775,16 @@ export default {
     // POST /api/2fa/totp/setup - Generate pending Base32 TOTP secret (Protected)
     // =========================================================================
     if (request.method === "POST" && url.pathname === "/api/2fa/totp/setup") {
-      const { user, errorResponse } = await authenticateRequest(request, env, db);
+      const { user, errorResponse } = await authenticateRequest(
+        request,
+        env,
+        db,
+        ctx,
+        "account:write"
+      );
       if (errorResponse) return errorResponse;
       if (!user.username) {
-        return jsonResponse(
+        return respond(
           { error: "Please sign in with a user account to set up 2FA" },
           { status: 400 }
         );
@@ -3152,32 +3792,23 @@ export default {
 
       try {
         const secret = generateBase32Secret(20);
-        try {
-          // Save to totp_pending_secret so the user is not locked out until they verify a 6-digit code
-          await db
-            .prepare("UPDATE users SET totp_pending_secret = ? WHERE username = ?")
-            .bind(secret, user.username)
-            .run();
-        } catch {
-          // Fallback if totp_pending_secret column wasn't added yet
-          await db
-            .prepare("UPDATE users SET totp_secret = ? WHERE username = ?")
-            .bind(secret, user.username)
-            .run();
-        }
+        await db
+          .prepare("UPDATE users SET totp_pending_secret = ? WHERE username = ?")
+          .bind(secret, user.username)
+          .run();
 
         const otpauthUrl = `otpauth://totp/AirportTracker:${encodeURIComponent(
           user.username
         )}?secret=${secret}&issuer=AirportTracker`;
 
-        return jsonResponse({
+        return respond({
           success: true,
           secret,
           otpauth_url: otpauthUrl,
           pending_verification: true,
         });
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "POST /api/2fa/totp/setup", db);
       }
     }
 
@@ -3185,44 +3816,44 @@ export default {
     // POST /api/2fa/totp/verify - Verify 6-digit code & activate TOTP 2FA (Protected)
     // =========================================================================
     if (request.method === "POST" && url.pathname === "/api/2fa/totp/verify") {
-      const { user, errorResponse } = await authenticateRequest(request, env, db);
+      const { user, errorResponse } = await authenticateRequest(
+        request,
+        env,
+        db,
+        ctx,
+        "account:write"
+      );
       if (errorResponse) return errorResponse;
       if (!user.username) {
-        return jsonResponse(
+        return respond(
           { error: "Please sign in with a user account to verify 2FA" },
           { status: 400 }
         );
       }
 
+      const { data: body, errorResponse: jsonErr } = await parseJsonBody(request, db);
+      if (jsonErr) return jsonErr;
+
       try {
-        const body = await request.json();
         const code = body.code || body.totp_code;
         if (!code) {
-          return jsonResponse(
+          return respond(
             { error: "Please enter the 6-digit code from your Authenticator app" },
             { status: 400 }
           );
         }
 
-        let record;
-        try {
-          record = await db
-            .prepare(
-              "SELECT totp_pending_secret, totp_secret FROM users WHERE username = ?"
-            )
-            .bind(user.username)
-            .first();
-        } catch {
-          record = await db
-            .prepare("SELECT totp_secret FROM users WHERE username = ?")
-            .bind(user.username)
-            .first();
-        }
+        const record = await db
+          .prepare(
+            "SELECT totp_pending_secret, totp_secret FROM users WHERE username = ?"
+          )
+          .bind(user.username)
+          .first();
 
         const candidateSecret =
           (record && record.totp_pending_secret) || (record && record.totp_secret);
         if (!candidateSecret) {
-          return jsonResponse(
+          return respond(
             { error: "No pending Authenticator setup found. Click Setup first." },
             { status: 400 }
           );
@@ -3230,32 +3861,25 @@ export default {
 
         const isValid = await verifyTotp(candidateSecret, code);
         if (!isValid) {
-          return jsonResponse(
+          return respond(
             { error: "Invalid 6-digit code. Check your Authenticator app and try again." },
             { status: 400 }
           );
         }
 
-        try {
-          await db
-            .prepare(
-              "UPDATE users SET totp_secret = ?, totp_pending_secret = NULL WHERE username = ?"
-            )
-            .bind(candidateSecret, user.username)
-            .run();
-        } catch {
-          await db
-            .prepare("UPDATE users SET totp_secret = ? WHERE username = ?")
-            .bind(candidateSecret, user.username)
-            .run();
-        }
+        await db
+          .prepare(
+            "UPDATE users SET totp_secret = ?, totp_pending_secret = NULL WHERE username = ?"
+          )
+          .bind(candidateSecret, user.username)
+          .run();
 
-        return jsonResponse({
+        return respond({
           success: true,
           totp_enabled: true,
         });
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "POST /api/2fa/totp/verify", db);
       }
     }
 
@@ -3270,52 +3894,58 @@ export default {
           url.pathname === "/api/2fa")) ||
       (request.method === "POST" && url.pathname === "/api/2fa/totp/disable")
     ) {
-      const { user, errorResponse } = await authenticateRequest(request, env, db);
+      const { user, errorResponse } = await authenticateRequest(
+        request,
+        env,
+        db,
+        ctx,
+        "account:write"
+      );
       if (errorResponse) return errorResponse;
       if (!user.username) {
-        return jsonResponse(
+        return respond(
           { error: "Please sign in with a user account to manage 2FA" },
           { status: 400 }
         );
       }
 
+      const { data: bodyData, errorResponse: jsonErr } = await parseJsonBody(
+        request,
+        db,
+        { optional: true }
+      );
+      if (jsonErr) return jsonErr;
+
       try {
         let targetType = "all";
-        let bodyData = null;
-        try {
-          bodyData = await request.json();
-        } catch {
-          // Optional JSON body
-        }
 
         if (url.pathname === "/api/2fa/totp" || url.pathname === "/api/2fa/totp/disable") {
           targetType = "totp";
         } else if (url.pathname === "/api/2fa/webauthn" || url.pathname === "/api/webauthn") {
           targetType = "webauthn";
         } else if (bodyData && bodyData.type) {
-          targetType = bodyData.type;
+          targetType = String(bodyData.type).toLowerCase();
+        }
+
+        if (!["totp", "webauthn", "all"].includes(targetType)) {
+          return respond(
+            { error: "Invalid 2FA target type. Must be 'totp', 'webauthn', or 'all'" },
+            { status: 400 }
+          );
         }
 
         if (targetType === "totp") {
-          try {
-            await db
-              .prepare(
-                "UPDATE users SET totp_secret = NULL, totp_pending_secret = NULL WHERE username = ?"
-              )
-              .bind(user.username)
-              .run();
-          } catch {
-            await db
-              .prepare("UPDATE users SET totp_secret = NULL WHERE username = ?")
-              .bind(user.username)
-              .run();
-          }
+          await db
+            .prepare(
+              "UPDATE users SET totp_secret = NULL, totp_pending_secret = NULL WHERE username = ?"
+            )
+            .bind(user.username)
+            .run();
         } else if (targetType === "webauthn") {
           const credentialIdToDelete =
             url.searchParams.get("credential_id") ||
             (bodyData && bodyData.credential_id) ||
             null;
-          await getUserPasskeys(db, user.username);
           if (credentialIdToDelete) {
             await db
               .prepare(
@@ -3324,46 +3954,30 @@ export default {
               .bind(user.username, credentialIdToDelete)
               .run();
           } else {
-            await db
-              .prepare("DELETE FROM user_passkeys WHERE username = ?")
-              .bind(user.username)
-              .run();
-            await db
-              .prepare(
-                "UPDATE users SET webauthn_challenge = NULL WHERE username = ?"
-              )
-              .bind(user.username)
-              .run();
+            await db.batch([
+              db.prepare("DELETE FROM user_passkeys WHERE username = ?").bind(user.username),
+              db
+                .prepare("UPDATE users SET webauthn_challenge = NULL WHERE username = ?")
+                .bind(user.username),
+            ]);
           }
         } else {
-          await getUserPasskeys(db, user.username);
-          await db
-            .prepare("DELETE FROM user_passkeys WHERE username = ?")
-            .bind(user.username)
-            .run();
-          try {
-            await db
+          await db.batch([
+            db.prepare("DELETE FROM user_passkeys WHERE username = ?").bind(user.username),
+            db
               .prepare(
                 "UPDATE users SET totp_secret = NULL, totp_pending_secret = NULL, webauthn_challenge = NULL WHERE username = ?"
               )
-              .bind(user.username)
-              .run();
-          } catch {
-            await db
-              .prepare(
-                "UPDATE users SET totp_secret = NULL, webauthn_challenge = NULL WHERE username = ?"
-              )
-              .bind(user.username)
-              .run();
-          }
+              .bind(user.username),
+          ]);
         }
 
-        return jsonResponse({
+        return respond({
           success: true,
           disabled: targetType,
         });
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "Disable 2FA", db);
       }
     }
 
@@ -3371,10 +3985,16 @@ export default {
     // POST /api/webauthn/register-options - Start YubiKey / Passkey enrollment (Protected)
     // =========================================================================
     if (request.method === "POST" && url.pathname === "/api/webauthn/register-options") {
-      const { user, errorResponse } = await authenticateRequest(request, env, db);
+      const { user, errorResponse } = await authenticateRequest(
+        request,
+        env,
+        db,
+        ctx,
+        "account:write"
+      );
       if (errorResponse) return errorResponse;
       if (!user.username) {
-        return jsonResponse(
+        return respond(
           { error: "Please sign in with a user account to register a security key" },
           { status: 400 }
         );
@@ -3389,7 +4009,7 @@ export default {
 
         const existingKeys = await getUserPasskeys(db, user.username);
 
-        return jsonResponse({
+        return respond({
           challenge,
           rpId: getRpId(request, url),
           pubKeyCredParams: [
@@ -3402,7 +4022,7 @@ export default {
           })),
         });
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "POST /api/webauthn/register-options", db);
       }
     }
 
@@ -3410,20 +4030,36 @@ export default {
     // PATCH /api/webauthn/edit-options - Edit label for a registered YubiKey / Passkey (Protected)
     // =========================================================================
     if (request.method === "PATCH" && url.pathname === "/api/webauthn/edit-options") {
-      const { user, errorResponse } = await authenticateRequest(request, env, db);
+      const { user, errorResponse } = await authenticateRequest(
+        request,
+        env,
+        db,
+        ctx,
+        "account:write"
+      );
       if (errorResponse) return errorResponse;
       if (!user.username) {
-        return jsonResponse(
+        return respond(
           { error: "Please sign in with a user account to edit a security key" },
           { status: 400 }
         );
       }
 
+      const { data: body, errorResponse: jsonErr } = await parseJsonBody(request, db);
+      if (jsonErr) return jsonErr;
+
       try {
-        const { credential_id, label } = await request.json();
-        if (!credential_id || !label) {
-          return jsonResponse(
+        const credentialId = String(body.credential_id || "").trim();
+        const label = String(body.label || "").trim();
+        if (!credentialId || !label) {
+          return respond(
             { error: "Missing required fields: credential_id and label" },
+            { status: 400 }
+          );
+        }
+        if (label.length > MAX_LABEL_LENGTH) {
+          return respond(
+            { error: `Security key label must not exceed ${MAX_LABEL_LENGTH} characters` },
             { status: 400 }
           );
         }
@@ -3432,74 +4068,162 @@ export default {
           .prepare(
             "UPDATE user_passkeys SET label = ? WHERE username = ? AND credential_id = ?"
           )
-          .bind(label, user.username, credential_id)
+          .bind(label, user.username, credentialId)
           .run();
 
-        if (result.changes === 0) {
-          return jsonResponse(
+        if ((result.meta?.changes ?? result.changes ?? 0) === 0) {
+          return respond(
             { error: "No matching security key found for this user" },
             { status: 404 }
           );
         }
 
-        return jsonResponse({
+        return respond({
           success: true,
-          updated: { credential_id, label },
+          updated: { credential_id: credentialId, label },
         });
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "PATCH /api/webauthn/edit-options", db);
       }
     }
 
     // =========================================================================
-    // POST /api/webauthn/register-verify - Save YubiKey credential_id & SPKI public_key (Protected)
+    // POST /api/webauthn/register-verify - Verify ceremony & save YubiKey public_key (Protected)
     // =========================================================================
     if (request.method === "POST" && url.pathname === "/api/webauthn/register-verify") {
-      const { user, errorResponse } = await authenticateRequest(request, env, db);
+      const { user, errorResponse } = await authenticateRequest(
+        request,
+        env,
+        db,
+        ctx,
+        "account:write"
+      );
       if (errorResponse) return errorResponse;
       if (!user.username) {
-        return jsonResponse(
+        return respond(
           { error: "Please sign in with a user account to register a security key" },
           { status: 400 }
         );
       }
 
+      const { data: body, errorResponse: jsonErr } = await parseJsonBody(request, db);
+      if (jsonErr) return jsonErr;
+
       try {
-        const { credential_id, public_key, label } = await request.json();
-        if (!credential_id || !public_key) {
-          return jsonResponse(
-            { error: "Missing required fields: credential_id and public_key" },
+        const credentialId = String(body.credential_id || "").trim();
+        const publicKey = String(body.public_key || "").trim();
+        const clientDataJson = body.client_data_json || body.clientDataJSON || "";
+        const rawLabel = body.label ? String(body.label).trim() : "";
+
+        if (!credentialId || !publicKey || !clientDataJson) {
+          return respond(
+            {
+              error:
+                "Missing required fields: credential_id, public_key, and client_data_json",
+            },
             { status: 400 }
           );
         }
 
-        const existingKeys = await getUserPasskeys(db, user.username);
-        const keyLabel = label || `Security Key #${existingKeys.length + 1}`;
+        if (rawLabel.length > MAX_LABEL_LENGTH) {
+          return respond(
+            { error: `Security key label must not exceed ${MAX_LABEL_LENGTH} characters` },
+            { status: 400 }
+          );
+        }
 
-        await db
-          .prepare(
-            `INSERT INTO user_passkeys (username, credential_id, public_key, label)
-             VALUES (?, ?, ?, ?)
-             ON CONFLICT(credential_id) DO UPDATE SET
-               public_key = excluded.public_key,
-               label = COALESCE(excluded.label, user_passkeys.label)`
-          )
-          .bind(user.username, credential_id, public_key, keyLabel)
-          .run();
+        const userRecord = await db
+          .prepare("SELECT webauthn_challenge FROM users WHERE username = ?")
+          .bind(user.username)
+          .first();
 
+        const expectedChallenge = userRecord?.webauthn_challenge;
+        if (!expectedChallenge) {
+          return respond(
+            { error: "No active WebAuthn registration challenge found. Request options first." },
+            { status: 400 }
+          );
+        }
+
+        // Always consume the one-time registration challenge
         await db
           .prepare("UPDATE users SET webauthn_challenge = NULL WHERE username = ?")
           .bind(user.username)
           .run();
 
+        let clientData;
+        try {
+          const clientDataBytes = base64UrlToBytes(clientDataJson);
+          clientData = JSON.parse(new TextDecoder().decode(clientDataBytes));
+        } catch {
+          return respond({ error: "Invalid client_data_json encoding" }, { status: 400 });
+        }
+
+        if (clientData.type !== "webauthn.create") {
+          return respond({ error: "Invalid WebAuthn ceremony type" }, { status: 400 });
+        }
+
+        if (clientData.challenge !== expectedChallenge) {
+          return respond({ error: "WebAuthn challenge mismatch" }, { status: 401 });
+        }
+
+        const expectedRpId = getRpId(request, url);
+        if (!isValidWebAuthnOrigin(clientData.origin, expectedRpId)) {
+          return respond({ error: "WebAuthn origin mismatch" }, { status: 401 });
+        }
+
+        let initialSignCount = 0;
+        const rawAuthData = body.authenticator_data || body.authenticatorData || null;
+        if (rawAuthData) {
+          const authCheck = await verifyAuthenticatorData(
+            base64UrlToBytes(rawAuthData),
+            expectedRpId
+          );
+          if (!authCheck.ok) {
+            return respond({ error: authCheck.error }, { status: 401 });
+          }
+          initialSignCount = authCheck.signCount;
+        }
+
+        const validSpki = await validateWebAuthnPublicKey(publicKey);
+        if (!validSpki) {
+          return respond(
+            { error: "Invalid SPKI public_key (must be ES256 or RS256)" },
+            { status: 400 }
+          );
+        }
+
+        // Prevent overwriting an already-registered credential_id
+        const existingCred = await db
+          .prepare("SELECT username FROM user_passkeys WHERE credential_id = ?")
+          .bind(credentialId)
+          .first();
+        if (existingCred) {
+          return respond(
+            { error: "This security key credential is already registered" },
+            { status: 409 }
+          );
+        }
+
+        const existingKeys = await getUserPasskeys(db, user.username);
+        const keyLabel = rawLabel || `Security Key #${existingKeys.length + 1}`;
+
+        await db
+          .prepare(
+            `INSERT INTO user_passkeys (username, credential_id, public_key, label, sign_count)
+             VALUES (?, ?, ?, ?, ?)`
+          )
+          .bind(user.username, credentialId, publicKey, keyLabel, initialSignCount)
+          .run();
+
         const updatedKeys = await getUserPasskeys(db, user.username);
 
-        return jsonResponse({
+        return respond({
           success: true,
           passkey_count: updatedKeys.length,
         });
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "POST /api/webauthn/register-verify", db);
       }
     }
 
@@ -3507,27 +4231,41 @@ export default {
     // POST /api/webauthn/login-options - Issue challenge for YubiKey / Passkey sign-in
     // =========================================================================
     if (request.method === "POST" && url.pathname === "/api/webauthn/login-options") {
+      const rateLimitErr = await enforceRateLimit(
+        request,
+        env.AUTH_RATE_LIMITER,
+        "webauthn-options",
+        db
+      );
+      if (rateLimitErr) return rateLimitErr;
+
+      const { data: body, errorResponse: jsonErr } = await parseJsonBody(request, db);
+      if (jsonErr) return jsonErr;
+
       try {
-        const { username, password } = await request.json();
+        const { username, password } = body;
         if (!username) {
-          return jsonResponse({ error: "Username is required" }, { status: 400 });
+          return respond({ error: "Username is required" }, { status: 400 });
         }
 
         const user = await db
-          .prepare("SELECT username, password FROM users WHERE username = ?")
-          .bind(username)
+          .prepare("SELECT * FROM users WHERE username = ?")
+          .bind(String(username).trim())
           .first();
 
         if (!user) {
-          return jsonResponse(
+          return respond(
             { error: "No YubiKey or security key registered for this user" },
             { status: 400 }
           );
         }
 
+        const lockoutResponse = checkAccountLockout(user, db);
+        if (lockoutResponse) return lockoutResponse;
+
         const passkeys = await getUserPasskeys(db, user.username);
         if (passkeys.length === 0) {
-          return jsonResponse(
+          return respond(
             { error: "No YubiKey or security key registered for this user" },
             { status: 400 }
           );
@@ -3538,7 +4276,7 @@ export default {
           const validPw = await verifyUserPassword(db, user, password);
           if (!validPw) {
             await recordFailedLoginAttempt(db, user);
-            return jsonResponse({ error: "Invalid username or password" }, { status: 401 });
+            return respond({ error: "Invalid username or password" }, { status: 401 });
           }
         }
 
@@ -3548,7 +4286,7 @@ export default {
           .bind(challenge, user.username)
           .run();
 
-        return jsonResponse({
+        return respond({
           challenge,
           rpId: getRpId(request, url),
           allowCredentials: passkeys.map((k) => ({
@@ -3558,7 +4296,7 @@ export default {
           })),
         });
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "POST /api/webauthn/login-options", db);
       }
     }
 
@@ -3566,6 +4304,17 @@ export default {
     // POST /api/webauthn/login-verify - Verify YubiKey / Passkey signature & issue session token
     // =========================================================================
     if (request.method === "POST" && url.pathname === "/api/webauthn/login-verify") {
+      const rateLimitErr = await enforceRateLimit(
+        request,
+        env.AUTH_RATE_LIMITER,
+        "webauthn-verify",
+        db
+      );
+      if (rateLimitErr) return rateLimitErr;
+
+      const { data: body, errorResponse: jsonErr } = await parseJsonBody(request, db);
+      if (jsonErr) return jsonErr;
+
       try {
         const {
           username,
@@ -3573,7 +4322,7 @@ export default {
           authenticator_data,
           client_data_json,
           signature,
-        } = await request.json();
+        } = body;
 
         if (
           !username ||
@@ -3582,7 +4331,7 @@ export default {
           !client_data_json ||
           !signature
         ) {
-          return jsonResponse(
+          return respond(
             { error: "Missing required WebAuthn assertion fields" },
             { status: 400 }
           );
@@ -3590,32 +4339,89 @@ export default {
 
         const user = await db
           .prepare("SELECT * FROM users WHERE username = ?")
-          .bind(username)
+          .bind(String(username).trim())
           .first();
 
-        if (!user || !user.webauthn_challenge) {
-          return jsonResponse(
+        if (!user) {
+          return respond(
             { error: "Invalid security key login state" },
             { status: 401 }
           );
         }
 
+        // Check brute-force lockout BEFORE performing crypto verification
+        const lockoutResponse = checkAccountLockout(user, db);
+        if (lockoutResponse) return lockoutResponse;
+
+        const expectedChallenge = user.webauthn_challenge;
+        if (!expectedChallenge) {
+          return respond(
+            { error: "Invalid security key login state" },
+            { status: 401 }
+          );
+        }
+
+        // Consume single-use challenge immediately to prevent assertion replay
+        await db
+          .prepare("UPDATE users SET webauthn_challenge = NULL WHERE username = ?")
+          .bind(user.username)
+          .run();
+
         const passkeys = await getUserPasskeys(db, user.username);
         const matchedKey = passkeys.find((k) => k.credential_id === credential_id);
         if (!matchedKey || !matchedKey.public_key) {
-          return jsonResponse(
+          await recordFailedLoginAttempt(db, user);
+          return respond(
             { error: "Unrecognized security key or passkey for this user" },
             { status: 401 }
           );
         }
 
-        const clientDataBytes = base64UrlToBytes(client_data_json);
-        const clientData = JSON.parse(new TextDecoder().decode(clientDataBytes));
-        if (clientData.challenge !== user.webauthn_challenge) {
-          return jsonResponse({ error: "Challenge mismatch" }, { status: 401 });
+        let clientDataBytes;
+        let clientData;
+        let authDataBytes;
+        let spkiBytes;
+        let sigBytes;
+        try {
+          clientDataBytes = base64UrlToBytes(client_data_json);
+          clientData = JSON.parse(new TextDecoder().decode(clientDataBytes));
+          authDataBytes = base64UrlToBytes(authenticator_data);
+          spkiBytes = base64UrlToBytes(matchedKey.public_key);
+          sigBytes = base64UrlToBytes(signature);
+        } catch {
+          return respond({ error: "Malformed WebAuthn assertion payload" }, { status: 400 });
         }
 
-        const authDataBytes = base64UrlToBytes(authenticator_data);
+        if (clientData.type !== "webauthn.get") {
+          return respond({ error: "Invalid WebAuthn assertion type" }, { status: 401 });
+        }
+
+        if (clientData.challenge !== expectedChallenge) {
+          await recordFailedLoginAttempt(db, user);
+          return respond({ error: "Challenge mismatch" }, { status: 401 });
+        }
+
+        const expectedRpId = getRpId(request, url);
+        if (!isValidWebAuthnOrigin(clientData.origin, expectedRpId)) {
+          await recordFailedLoginAttempt(db, user);
+          return respond({ error: "WebAuthn origin mismatch" }, { status: 401 });
+        }
+
+        const authCheck = await verifyAuthenticatorData(authDataBytes, expectedRpId);
+        if (!authCheck.ok) {
+          await recordFailedLoginAttempt(db, user);
+          return respond({ error: authCheck.error }, { status: 401 });
+        }
+
+        const storedSignCount = Number(matchedKey.sign_count || 0);
+        if (storedSignCount > 0 && authCheck.signCount <= storedSignCount) {
+          await recordFailedLoginAttempt(db, user);
+          return respond(
+            { error: "Security key signature counter anomaly detected" },
+            { status: 401 }
+          );
+        }
+
         const clientDataHash = new Uint8Array(
           await crypto.subtle.digest("SHA-256", clientDataBytes)
         );
@@ -3623,8 +4429,6 @@ export default {
         signedData.set(authDataBytes, 0);
         signedData.set(clientDataHash, authDataBytes.length);
 
-        const spkiBytes = base64UrlToBytes(matchedKey.public_key);
-        const sigBytes = base64UrlToBytes(signature);
         let isValid = false;
 
         try {
@@ -3661,18 +4465,15 @@ export default {
 
         if (!isValid) {
           await recordFailedLoginAttempt(db, user);
-          return jsonResponse(
+          return respond(
             { error: "Security key signature verification failed" },
             { status: 401 }
           );
         }
 
-        const lockoutResponse = checkAccountLockout(user);
-        if (lockoutResponse) return lockoutResponse;
-
         const accountStatus = user.status || "approved";
         if (accountStatus !== "approved") {
-          return jsonResponse(
+          return respond(
             {
               error:
                 accountStatus === "pending"
@@ -3685,15 +4486,18 @@ export default {
           );
         }
 
+        if (authCheck.signCount > storedSignCount) {
+          await db
+            .prepare("UPDATE user_passkeys SET sign_count = ? WHERE id = ?")
+            .bind(authCheck.signCount, matchedKey.id)
+            .run();
+        }
+
         await clearFailedLoginAttempts(db, user.username);
-        await db
-          .prepare("UPDATE users SET webauthn_challenge = NULL WHERE username = ?")
-          .bind(user.username)
-          .run();
         const session = await createUserSession(db, request, user.username);
 
         const adminFlag = isUserAdmin(user);
-        return jsonResponse({
+        return respond({
           success: true,
           token: session.token,
           expires_at: session.expires_at,
@@ -3703,23 +4507,62 @@ export default {
           status: accountStatus,
         });
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "POST /api/webauthn/login-verify", db);
       }
     }
 
     // =========================================================================
-    // GET /api/visits - Public read access (with airport metadata join)
+    // GET /api/visits - Public read access (with airport metadata join & keyset pagination)
     // =========================================================================
     if (request.method === "GET" && url.pathname === "/api/visits") {
       try {
-        const cacheKey = new Request(url.toString(), { method: "GET" });
+        const cacheKey = buildVersionedCacheKey(url, "visits");
         const cached = await cache.match(cacheKey);
         if (cached) return cached;
 
         const username = url.searchParams.get("username");
         const limitParam = parseInt(url.searchParams.get("limit") || "100", 10);
         const limit = Number.isFinite(limitParam) ? Math.min(Math.max(limitParam, 1), 500) : 100;
-        const beforeDate = url.searchParams.get("before");
+        const rawBefore = url.searchParams.get("before");
+        const rawBeforeId = url.searchParams.get("before_id");
+
+        let beforeDate = null;
+        let beforeId = null;
+
+        if (rawBefore) {
+          const colonIdx = rawBefore.indexOf(":");
+          if (colonIdx !== -1) {
+            beforeDate = rawBefore.slice(0, colonIdx).trim();
+            const parsedCursorId = Number(rawBefore.slice(colonIdx + 1).trim());
+            if (!Number.isInteger(parsedCursorId) || parsedCursorId <= 0) {
+              return respond(
+                { error: "Invalid cursor format for 'before'. Expected YYYY-MM-DD or YYYY-MM-DD:<id>" },
+                { status: 400 }
+              );
+            }
+            beforeId = parsedCursorId;
+          } else {
+            beforeDate = rawBefore.trim();
+          }
+
+          if (!isValidIsoDate(beforeDate)) {
+            return respond(
+              { error: "Invalid 'before' date parameter. Expected ISO format YYYY-MM-DD" },
+              { status: 400 }
+            );
+          }
+        }
+
+        if (rawBeforeId != null && rawBeforeId !== "") {
+          const parsedBeforeId = Number(rawBeforeId);
+          if (!Number.isInteger(parsedBeforeId) || parsedBeforeId <= 0) {
+            return respond(
+              { error: "Invalid 'before_id' parameter. Must be a positive integer" },
+              { status: 400 }
+            );
+          }
+          beforeId = parsedBeforeId;
+        }
 
         const conditions = [];
         const params = [];
@@ -3728,84 +4571,51 @@ export default {
           conditions.push("v.username = ?");
           params.push(username);
         }
-        if (beforeDate) {
+        if (beforeDate && beforeId != null) {
+          conditions.push("(v.visit_date < ? OR (v.visit_date = ? AND v.id < ?))");
+          params.push(beforeDate, beforeDate, beforeId);
+        } else if (beforeDate) {
           conditions.push("v.visit_date < ?");
           params.push(beforeDate);
         }
         const whereClause = conditions.length > 0 ? ` WHERE ${conditions.join(" AND ")}` : "";
         params.push(limit);
 
-        let results;
-        try {
-          const query = `
-            SELECT
-              v.id,
-              v.iata_code,
-              COALESCE(v.airport_name, a.name) AS airport_name,
-              v.visit_date,
-              v.username,
-              v.notes,
-              v.origin_iata,
-              COALESCE(v.destination_iata, v.iata_code) AS destination_iata,
-              v.flight_number,
-              v.distance_km,
-              a.city,
-              a.country,
-              a.latitude,
-              a.longitude
-            FROM airport_visits v
-            LEFT JOIN airports a ON v.iata_code = a.iata_code
-            ${whereClause}
-            ORDER BY v.visit_date DESC
-            LIMIT ?
-          `;
-          ({ results } = await db.prepare(query).bind(...params).all());
-        } catch {
-          try {
-            await db
-              .prepare("ALTER TABLE airport_visits ADD COLUMN destination_iata TEXT")
-              .run();
-            const retryQuery = `
-              SELECT
-                v.id,
-                v.iata_code,
-                COALESCE(v.airport_name, a.name) AS airport_name,
-                v.visit_date,
-                v.username,
-                v.notes,
-                v.origin_iata,
-                COALESCE(v.destination_iata, v.iata_code) AS destination_iata,
-                v.flight_number,
-                v.distance_km,
-                a.city,
-                a.country,
-                a.latitude,
-                a.longitude
-              FROM airport_visits v
-              LEFT JOIN airports a ON v.iata_code = a.iata_code
-              ${whereClause}
-              ORDER BY v.visit_date DESC
-              LIMIT ?
-            `;
-            ({ results } = await db.prepare(retryQuery).bind(...params).all());
-          } catch {
-            // Fallback if 0003 migration has not been run yet
-            const fallbackQuery = `
-              SELECT id, iata_code, airport_name, visit_date, username, notes
-              FROM airport_visits v
-              ${whereClause}
-              ORDER BY v.visit_date DESC
-              LIMIT ?
-            `;
-            ({ results } = await db.prepare(fallbackQuery).bind(...params).all());
-          }
-        }
+        const query = `
+          SELECT
+            v.id,
+            v.iata_code,
+            COALESCE(v.airport_name, a.name) AS airport_name,
+            v.visit_date,
+            v.username,
+            v.notes,
+            v.origin_iata,
+            COALESCE(v.destination_iata, v.iata_code) AS destination_iata,
+            v.flight_number,
+            v.distance_km,
+            a.city,
+            a.country,
+            a.latitude,
+            a.longitude
+          FROM airport_visits v
+          LEFT JOIN airports a ON v.iata_code = a.iata_code
+          ${whereClause}
+          ORDER BY v.visit_date DESC, v.id DESC
+          LIMIT ?
+        `;
+        const { results } = await db.prepare(query).bind(...params).all();
+        const rows = results || [];
+        const lastRow = rows.length === limit ? rows[rows.length - 1] : null;
+        const extraHeaders =
+          lastRow && lastRow.visit_date && lastRow.id != null
+            ? { "x-next-cursor": `${lastRow.visit_date}:${lastRow.id}` }
+            : {};
 
-        const response = Response.json(results, { headers: cacheHeaders() });
+        const response = Response.json(rows, { headers: cacheHeaders(extraHeaders) });
         ctx.waitUntil(cache.put(cacheKey, response.clone()));
         return response;
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "GET /api/visits", db);
       }
     }
 
@@ -3814,7 +4624,7 @@ export default {
     // =========================================================================
     if (request.method === "GET" && url.pathname === "/api/visits/airports") {
       try {
-        const cacheKey = new Request(url.toString(), { method: "GET" });
+        const cacheKey = buildVersionedCacheKey(url, "visits");
         const cached = await cache.match(cacheKey);
         if (cached) return cached;
 
@@ -3834,7 +4644,7 @@ export default {
         if (distinct) {
           query += " GROUP BY iata_code ORDER BY last_visit_date DESC";
         } else {
-          query += " ORDER BY visit_date DESC";
+          query += " ORDER BY visit_date DESC, id DESC";
         }
 
         const { results } = await db.prepare(query).bind(...params).all();
@@ -3843,7 +4653,7 @@ export default {
         ctx.waitUntil(cache.put(cacheKey, response.clone()));
         return response;
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "GET /api/visits/airports", db);
       }
     }
 
@@ -3852,7 +4662,7 @@ export default {
     // =========================================================================
     if (request.method === "GET" && url.pathname === "/api/stats") {
       try {
-        const cacheKey = new Request(url.toString(), { method: "GET" });
+        const cacheKey = buildVersionedCacheKey(url, "visits");
         const cached = await cache.match(cacheKey);
         if (cached) return cached;
 
@@ -3995,7 +4805,7 @@ export default {
         ctx.waitUntil(cache.put(cacheKey, response.clone()));
         return response;
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "GET /api/stats", db);
       }
     }
 
@@ -4006,8 +4816,16 @@ export default {
       request.method === "GET" &&
       (url.pathname === "/api/flights" || url.pathname.startsWith("/api/flights/"))
     ) {
+      const rateLimitErr = await enforceRateLimit(
+        request,
+        env.FLIGHT_LOOKUP_LIMITER,
+        "flights",
+        db
+      );
+      if (rateLimitErr) return rateLimitErr;
+
       try {
-        const cacheKey = new Request(url.toString(), { method: "GET" });
+        const cacheKey = buildVersionedCacheKey(url, "airports");
         const cached = await cache.match(cacheKey);
         if (cached) return cached;
 
@@ -4021,17 +4839,29 @@ export default {
           url.searchParams.get("callsign");
 
         if (!flightNumber) {
-          return jsonResponse(
+          return respond(
             { error: "Provide a flight_number query parameter (e.g. ?flight_number=BA968)" },
             { status: 400 }
           );
         }
 
-        const route = await resolveFlightRoute(db, flightNumber);
+        const cleanedFlight = String(flightNumber).trim().toUpperCase().replace(/\s+/g, "");
+        if (
+          cleanedFlight.length < 2 ||
+          cleanedFlight.length > MAX_FLIGHT_NUMBER_LENGTH ||
+          !/^[A-Z0-9]+$/.test(cleanedFlight)
+        ) {
+          return respond(
+            { error: "Invalid flight_number format" },
+            { status: 400 }
+          );
+        }
+
+        const route = await resolveFlightRoute(db, cleanedFlight);
         if (!route) {
-          return jsonResponse(
+          return respond(
             {
-              error: `Could not resolve route for flight '${String(flightNumber).toUpperCase()}'`,
+              error: `Could not resolve route for flight '${cleanedFlight}'`,
             },
             { status: 404 }
           );
@@ -4041,7 +4871,7 @@ export default {
         ctx.waitUntil(cache.put(cacheKey, response.clone()));
         return response;
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "GET /api/flights", db);
       }
     }
 
@@ -4050,7 +4880,7 @@ export default {
     // =========================================================================
     if (request.method === "GET" && url.pathname === "/api/airports") {
       try {
-        const cacheKey = new Request(url.toString(), { method: "GET" });
+        const cacheKey = buildVersionedCacheKey(url, "airports");
         const cached = await cache.match(cacheKey);
         if (cached) return cached;
 
@@ -4063,15 +4893,37 @@ export default {
           url.searchParams.get("lng") ??
           url.searchParams.get("longitude");
 
-        if (latParam != null && lonParam != null && latParam !== "" && lonParam !== "") {
-          const limitParam = parseInt(url.searchParams.get("limit") || "5", 10) || 5;
-          const maxKmParam = url.searchParams.get("max_km")
-            ? Number(url.searchParams.get("max_km"))
-            : null;
-          let nearest = await findNearestAirports(db, latParam, lonParam, limitParam);
-          if (maxKmParam != null && Number.isFinite(maxKmParam)) {
-            nearest = nearest.filter((a) => a.distance_from_location_km <= maxKmParam);
+        if (
+          (latParam != null && latParam !== "") ||
+          (lonParam != null && lonParam !== "")
+        ) {
+          if (!isValidCoordinatePair(latParam, lonParam)) {
+            return respond(
+              {
+                error:
+                  "Invalid coordinates: latitude must be in [-90, 90] and longitude must be in [-180, 180]",
+              },
+              { status: 400 }
+            );
           }
+          const limitParam = parseInt(url.searchParams.get("limit") || "5", 10) || 5;
+          const maxKmRaw = url.searchParams.get("max_km");
+          const maxKmParam =
+            maxKmRaw != null && maxKmRaw !== "" ? Number(maxKmRaw) : null;
+          if (maxKmParam != null && (!Number.isFinite(maxKmParam) || maxKmParam <= 0)) {
+            return respond(
+              { error: "max_km must be a positive number" },
+              { status: 400 }
+            );
+          }
+
+          const nearest = await findNearestAirports(
+            db,
+            latParam,
+            lonParam,
+            limitParam,
+            maxKmParam
+          );
           const response = Response.json(nearest, { headers: cacheHeaders() });
           ctx.waitUntil(cache.put(cacheKey, response.clone()));
           return response;
@@ -4096,23 +4948,52 @@ export default {
         ctx.waitUntil(cache.put(cacheKey, response.clone()));
         return response;
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "GET /api/airports", db);
       }
     }
 
     // =========================================================================
-    // POST /api/airports - Add or batch-upsert reference airports (Protected)
+    // POST /api/airports - Add or batch-upsert reference airports (Admin Only)
     // =========================================================================
     if (request.method === "POST" && url.pathname === "/api/airports") {
-      const { errorResponse } = await authenticateRequest(request, env, db);
+      const { user, errorResponse } = await authenticateRequest(
+        request,
+        env,
+        db,
+        ctx,
+        "admin"
+      );
       if (errorResponse) return errorResponse;
+      if (!isUserAdmin(user)) {
+        return respond(
+          { error: "Forbidden: Administrator privileges required to modify reference airports" },
+          { status: 403 }
+        );
+      }
+
+      const { data: body, errorResponse: jsonErr } = await parseJsonBody(
+        request,
+        db,
+        { allowArray: true }
+      );
+      if (jsonErr) return jsonErr;
 
       try {
-        const body = await request.json();
-        const items = Array.isArray(body) ? body : Array.isArray(body.airports) ? body.airports : [body];
+        const items = Array.isArray(body)
+          ? body
+          : Array.isArray(body.airports)
+          ? body.airports
+          : [body];
 
         if (items.length === 0) {
-          return jsonResponse({ error: "No airport records provided" }, { status: 400 });
+          return respond({ error: "No airport records provided" }, { status: 400 });
+        }
+
+        if (items.length > MAX_BATCH_SIZE) {
+          return respond(
+            { error: `Batch size cannot exceed ${MAX_BATCH_SIZE} airports per request` },
+            { status: 400 }
+          );
         }
 
         const stmt = db.prepare(
@@ -4128,18 +5009,58 @@ export default {
 
         const batchStatements = [];
         for (const item of items) {
-          if (!item.iata_code || !item.name || item.latitude == null || item.longitude == null) {
-            return jsonResponse(
+          if (
+            !item ||
+            typeof item !== "object" ||
+            !item.iata_code ||
+            !item.name ||
+            item.latitude == null ||
+            item.longitude == null
+          ) {
+            return respond(
               { error: "Each airport requires iata_code, name, latitude, and longitude" },
               { status: 400 }
             );
           }
+
+          const cleanCode = String(item.iata_code).trim().toUpperCase();
+          if (!isValidIataCode(cleanCode)) {
+            return respond(
+              { error: `Invalid IATA airport code '${cleanCode}'` },
+              { status: 400 }
+            );
+          }
+
+          if (!isValidCoordinatePair(item.latitude, item.longitude)) {
+            return respond(
+              {
+                error: `Invalid coordinates for '${cleanCode}': latitude must be in [-90, 90] and longitude in [-180, 180]`,
+              },
+              { status: 400 }
+            );
+          }
+
+          const cleanName = String(item.name).trim();
+          const cleanCity = item.city ? String(item.city).trim() : null;
+          const cleanCountry = item.country ? String(item.country).trim() : null;
+          if (
+            !cleanName ||
+            cleanName.length > MAX_NAME_LENGTH ||
+            (cleanCity && cleanCity.length > MAX_NAME_LENGTH) ||
+            (cleanCountry && cleanCountry.length > MAX_NAME_LENGTH)
+          ) {
+            return respond(
+              { error: `Airport name, city, and country must not exceed ${MAX_NAME_LENGTH} characters` },
+              { status: 400 }
+            );
+          }
+
           batchStatements.push(
             stmt.bind(
-              String(item.iata_code).trim().toUpperCase(),
-              item.name,
-              item.city || null,
-              item.country || null,
+              cleanCode,
+              cleanName,
+              cleanCity,
+              cleanCountry,
               Number(item.latitude),
               Number(item.longitude)
             )
@@ -4149,73 +5070,144 @@ export default {
         const results = await db.batch(batchStatements);
         const totalChanges = results.reduce((acc, r) => acc + (r.meta?.changes || 0), 0);
 
-        ctx.waitUntil(cache.delete(`${url.origin}/api/airports`));
-        return jsonResponse({ success: true, count: batchStatements.length, changes: totalChanges });
+        ctx.waitUntil(invalidateAirportCaches(cache, url.origin));
+        return respond({ success: true, count: batchStatements.length, changes: totalChanges });
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "POST /api/airports", db);
       }
     }
 
     // =========================================================================
-    // POST /api/visits - Single visit insert (Protected by session_token)
+    // POST /api/visits - Single visit insert (Protected by session_token or visits:write API key)
     // =========================================================================
     if (request.method === "POST" && url.pathname === "/api/visits") {
-      const { user, errorResponse } = await authenticateRequest(request, env, db);
+      const { user, errorResponse } = await authenticateRequest(
+        request,
+        env,
+        db,
+        ctx,
+        "visits:write"
+      );
       if (errorResponse) return errorResponse;
 
+      const { data: body, errorResponse: jsonErr } = await parseJsonBody(request, db);
+      if (jsonErr) return jsonErr;
+
       try {
-        const body = await request.json();
         const { iata_code, airport_name, visit_date, notes, origin_iata, flight_number } = body;
         const rawLat = body.latitude ?? body.lat ?? null;
         const rawLon = body.longitude ?? body.lon ?? body.lng ?? null;
-        const gpsLat =
-          rawLat != null && rawLat !== ""
-            ? Number(String(rawLat).trim().replace(",", "."))
-            : null;
-        const gpsLon =
-          rawLon != null && rawLon !== ""
-            ? Number(String(rawLon).trim().replace(",", "."))
-            : null;
-        const hasGps =
-          gpsLat != null &&
-          gpsLon != null &&
-          Number.isFinite(gpsLat) &&
-          Number.isFinite(gpsLon);
+        const hasAnyCoord =
+          (rawLat != null && rawLat !== "") || (rawLon != null && rawLon !== "");
+        let gpsLat = null;
+        let gpsLon = null;
+        let hasGps = false;
 
-        // Automatically use the authenticated user's username (fallback to body.username for API_SECRET)
-        const username = user.username || body.username || null;
+        if (hasAnyCoord) {
+          gpsLat =
+            rawLat != null && rawLat !== ""
+              ? Number(String(rawLat).trim().replace(",", "."))
+              : NaN;
+          gpsLon =
+            rawLon != null && rawLon !== ""
+              ? Number(String(rawLon).trim().replace(",", "."))
+              : NaN;
+          if (!isValidCoordinatePair(gpsLat, gpsLon)) {
+            return respond(
+              {
+                error:
+                  "Invalid GPS coordinates: latitude must be in [-90, 90] and longitude must be in [-180, 180]",
+              },
+              { status: 400 }
+            );
+          }
+          hasGps = true;
+        }
+
+        // Non-admin users always log visits under their own username
+        const username =
+          user.isAdmin && body.username
+            ? String(body.username).trim()
+            : user.username || null;
+        if (!username) {
+          return respond({ error: "Missing required field: username" }, { status: 400 });
+        }
 
         // Default visit_date to today's ISO date (`YYYY-MM-DD`) whenever omitted or empty
         const resolvedVisitDate =
           (visit_date && String(visit_date).trim()) ||
           new Date().toISOString().slice(0, 10);
 
+        if (!isValidIsoDate(resolvedVisitDate)) {
+          return respond(
+            { error: "Invalid visit_date. Expected a valid ISO calendar date (YYYY-MM-DD)" },
+            { status: 400 }
+          );
+        }
+
+        if (notes != null && String(notes).length > MAX_NOTES_LENGTH) {
+          return respond(
+            { error: `Notes must not exceed ${MAX_NOTES_LENGTH} characters` },
+            { status: 400 }
+          );
+        }
+
+        if (airport_name != null && String(airport_name).length > MAX_NAME_LENGTH) {
+          return respond(
+            { error: `airport_name must not exceed ${MAX_NAME_LENGTH} characters` },
+            { status: 400 }
+          );
+        }
+
+        const cleanFlightNumber =
+          flight_number && String(flight_number).trim()
+            ? String(flight_number).trim().toUpperCase().replace(/\s+/g, "")
+            : null;
+
+        if (
+          cleanFlightNumber &&
+          (cleanFlightNumber.length > MAX_FLIGHT_NUMBER_LENGTH ||
+            !/^[A-Z0-9-]+$/.test(cleanFlightNumber))
+        ) {
+          return respond(
+            { error: `Invalid flight_number (max ${MAX_FLIGHT_NUMBER_LENGTH} alphanumeric characters)` },
+            { status: 400 }
+          );
+        }
+
         let visitedCode = iata_code ? String(iata_code).trim().toUpperCase() : "";
         let flightDestCode = body.destination_iata
           ? String(body.destination_iata).trim().toUpperCase()
           : "";
-        let gpsDetectedCode = "";
         let detectedFromGps = false;
         let gpsDistanceKm = null;
 
-        // 1. If GPS coordinates are provided and iata_code wasn't explicitly typed, the GPS airport IS the visited airport!
+        // 1. If GPS coordinates are provided and iata_code wasn't explicitly typed, the GPS airport IS the visited airport
         if (hasGps && !visitedCode) {
           const maxRadiusKm =
             body.max_distance_km != null && Number.isFinite(Number(body.max_distance_km))
               ? Number(body.max_distance_km)
               : 35;
+          if (maxRadiusKm <= 0 || maxRadiusKm > 500) {
+            return respond(
+              { error: "max_distance_km must be between 1 and 500" },
+              { status: 400 }
+            );
+          }
+
+          // Query without maxKm first so we can report the closest airport if outside maxRadiusKm
           const nearestList = await findNearestAirports(db, gpsLat, gpsLon, 1);
           const closest = nearestList[0];
 
           if (!closest) {
-            return jsonResponse(
+            return respond(
               { error: "No airports found in reference database for GPS lookup" },
               { status: 400 }
             );
           }
 
           if (closest.distance_from_location_km > maxRadiusKm) {
-            return jsonResponse(
+            return respond(
               {
                 error: `No airport found within ${maxRadiusKm} km of your GPS coordinates. Closest airport is ${closest.name} (${closest.iata_code}) at ${closest.distance_from_location_km} km away.`,
                 closest_airport: closest,
@@ -4224,25 +5216,17 @@ export default {
             );
           }
 
-          gpsDetectedCode = closest.iata_code.toUpperCase();
-          visitedCode = gpsDetectedCode;
+          visitedCode = closest.iata_code.toUpperCase();
           detectedFromGps = true;
           gpsDistanceKm = closest.distance_from_location_km;
         }
-
-        const cleanFlightNumber =
-          flight_number && String(flight_number).trim()
-            ? String(flight_number).trim().toUpperCase().replace(/\s+/g, "")
-            : null;
 
         let origCode =
           origin_iata && String(origin_iata).trim()
             ? String(origin_iata).trim().toUpperCase()
             : null;
 
-        // 2. If a flight_number was provided and either origin_iata or visitedCode is missing, look up the flight route!
-        //    Visited airport (`visitedCode`) stays the GPS location (e.g. LTN), while `origCode` and `flightDestCode`
-        //    record the flight's origin and destination!
+        // 2. If a flight_number was provided and either origin_iata or visitedCode is missing, look up the flight route
         let resolvedRoute = null;
         if (cleanFlightNumber && (!origCode || !visitedCode)) {
           resolvedRoute = await resolveFlightRoute(db, cleanFlightNumber);
@@ -4259,7 +5243,6 @@ export default {
           }
         }
 
-        // If flightDestCode ended up equal to origCode while visitedCode is a different airport, use visitedCode as destination
         if (
           flightDestCode &&
           origCode &&
@@ -4270,13 +5253,12 @@ export default {
           flightDestCode = visitedCode;
         }
 
-        // If user passed destination_iata explicitly alongside GPS without a flight lookup, GPS is the origin
         if (flightDestCode && !origCode && visitedCode && visitedCode !== flightDestCode) {
           origCode = visitedCode;
         }
 
         if (!visitedCode) {
-          return jsonResponse(
+          return respond(
             {
               error:
                 "Missing required fields: provide iata_code, flight_number, or latitude and longitude for GPS check-in",
@@ -4287,18 +5269,14 @@ export default {
 
         // 3. If origin_iata is still blank and auto_origin is enabled, infer origin from the user's most recent airport visit
         if (!origCode && body.auto_origin === true && username) {
-          try {
-            const lastVisit = await db
-              .prepare(
-                "SELECT iata_code FROM airport_visits WHERE username = ? AND iata_code != ? ORDER BY visit_date DESC, id DESC LIMIT 1"
-              )
-              .bind(username, visitedCode)
-              .first();
-            if (lastVisit && lastVisit.iata_code) {
-              origCode = String(lastVisit.iata_code).trim().toUpperCase();
-            }
-          } catch {
-            // Non-fatal if previous visit lookup fails
+          const lastVisit = await db
+            .prepare(
+              "SELECT iata_code FROM airport_visits WHERE username = ? AND iata_code != ? ORDER BY visit_date DESC, id DESC LIMIT 1"
+            )
+            .bind(username, visitedCode)
+            .first();
+          if (lastVisit && lastVisit.iata_code) {
+            origCode = String(lastVisit.iata_code).trim().toUpperCase();
           }
         }
 
@@ -4306,7 +5284,6 @@ export default {
           flightDestCode = visitedCode;
         }
 
-        // Prevent self-loop when no actual route exists
         if (!origin_iata && !flightDestCode && origCode === visitedCode) {
           origCode = null;
         }
@@ -4319,7 +5296,7 @@ export default {
         ]);
         const visitedAirport = airportMap.get(visitedCode);
         if (!visitedAirport) {
-          return jsonResponse(
+          return respond(
             { error: `Invalid or unknown iata_code '${visitedCode}'. It must match an airport in /api/airports.` },
             { status: 400 }
           );
@@ -4327,7 +5304,7 @@ export default {
 
         const origAirport = origCode ? airportMap.get(origCode) : null;
         if (origCode && !origAirport) {
-          return jsonResponse(
+          return respond(
             { error: `Invalid or unknown origin_iata '${origCode}'. It must match an airport in /api/airports.` },
             { status: 400 }
           );
@@ -4338,9 +5315,8 @@ export default {
           : visitedAirport;
 
         const resolvedName =
-          airport_name || (visitedAirport ? visitedAirport.name : null);
+          airport_name ? String(airport_name).trim() : visitedAirport.name || null;
 
-        // Calculate flight distance between origin_iata (e.g. LTN) and destination_iata (e.g. CLJ)
         const distanceKm =
           origAirport &&
           destAirport &&
@@ -4353,53 +5329,24 @@ export default {
               )
             : null;
 
-        let info;
-        try {
-          info = await db
-            .prepare(
-              `INSERT INTO airport_visits
-                (iata_code, airport_name, visit_date, notes, username, origin_iata, destination_iata, flight_number, distance_km)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-            )
-            .bind(
-              visitedCode,
-              resolvedName,
-              resolvedVisitDate,
-              notes || null,
-              username,
-              origCode,
-              flightDestCode,
-              cleanFlightNumber,
-              distanceKm
-            )
-            .run();
-        } catch {
-          try {
-            await db
-              .prepare("ALTER TABLE airport_visits ADD COLUMN destination_iata TEXT")
-              .run();
-          } catch {
-            // Ignore if column exists
-          }
-          // Fallback if destination_iata column isn't available
-          info = await db
-            .prepare(
-              `INSERT INTO airport_visits
-                (iata_code, airport_name, visit_date, notes, username, origin_iata, flight_number, distance_km)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-            )
-            .bind(
-              visitedCode,
-              resolvedName,
-              resolvedVisitDate,
-              notes || null,
-              username,
-              origCode,
-              cleanFlightNumber,
-              distanceKm
-            )
-            .run();
-        }
+        const info = await db
+          .prepare(
+            `INSERT INTO airport_visits
+              (iata_code, airport_name, visit_date, notes, username, origin_iata, destination_iata, flight_number, distance_km)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            visitedCode,
+            resolvedName,
+            resolvedVisitDate,
+            notes != null && String(notes).trim() !== "" ? String(notes) : null,
+            username,
+            origCode,
+            flightDestCode,
+            cleanFlightNumber,
+            distanceKm
+          )
+          .run();
 
         ctx.waitUntil(invalidateVisitCaches(cache, url.origin, [username]));
 
@@ -4412,7 +5359,7 @@ export default {
         if (distanceKm != null) routeParts.push(`${distanceKm} km`);
         const detailsBadge = routeParts.join(" · ");
 
-        return jsonResponse({
+        return respond({
           success: true,
           id: info.meta.last_row_id,
           username,
@@ -4433,7 +5380,7 @@ export default {
             : `Checked in at ${resolvedName} (${detailsBadge})! ✈️`,
         });
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "POST /api/visits", db);
       }
     }
 
@@ -4441,37 +5388,85 @@ export default {
     // POST /api/visits/batch - Bulk insert visits via D1 db.batch() (Protected)
     // =========================================================================
     if (request.method === "POST" && url.pathname === "/api/visits/batch") {
-      const { user, errorResponse } = await authenticateRequest(request, env, db);
+      const { user, errorResponse } = await authenticateRequest(
+        request,
+        env,
+        db,
+        ctx,
+        "visits:write"
+      );
       if (errorResponse) return errorResponse;
 
+      const { data: body, errorResponse: jsonErr } = await parseJsonBody(
+        request,
+        db,
+        { allowArray: true }
+      );
+      if (jsonErr) return jsonErr;
+
       try {
-        const body = await request.json();
         const visits = Array.isArray(body) ? body : body.visits;
 
         if (!Array.isArray(visits) || visits.length === 0) {
-          return jsonResponse(
+          return respond(
             { error: "Request body must contain a non-empty 'visits' array" },
+            { status: 400 }
+          );
+        }
+
+        if (visits.length > MAX_BATCH_SIZE) {
+          return respond(
+            { error: `Batch size cannot exceed ${MAX_BATCH_SIZE} visits per request` },
             { status: 400 }
           );
         }
 
         const allCodes = [];
         for (const v of visits) {
-          if (!v.iata_code || !v.visit_date) {
-            return jsonResponse(
+          if (!v || typeof v !== "object" || !v.iata_code || !v.visit_date) {
+            return respond(
               { error: "Every visit in batch must include iata_code and visit_date" },
               { status: 400 }
             );
           }
+          if (!isValidIsoDate(v.visit_date)) {
+            return respond(
+              { error: `Invalid visit_date '${v.visit_date}'. Expected ISO format YYYY-MM-DD` },
+              { status: 400 }
+            );
+          }
+          if (v.notes != null && String(v.notes).length > MAX_NOTES_LENGTH) {
+            return respond(
+              { error: `Notes must not exceed ${MAX_NOTES_LENGTH} characters` },
+              { status: 400 }
+            );
+          }
+          if (v.airport_name != null && String(v.airport_name).length > MAX_NAME_LENGTH) {
+            return respond(
+              { error: `airport_name must not exceed ${MAX_NAME_LENGTH} characters` },
+              { status: 400 }
+            );
+          }
+          if (
+            v.flight_number != null &&
+            String(v.flight_number).trim().length > MAX_FLIGHT_NUMBER_LENGTH
+          ) {
+            return respond(
+              { error: `flight_number must not exceed ${MAX_FLIGHT_NUMBER_LENGTH} characters` },
+              { status: 400 }
+            );
+          }
+
           allCodes.push(v.iata_code);
           if (v.origin_iata) allCodes.push(v.origin_iata);
+          if (v.destination_iata) allCodes.push(v.destination_iata);
         }
 
         const airportMap = await lookupAirportsMap(db, allCodes);
         const insertStmt = db.prepare(
           `INSERT INTO airport_visits
-            (iata_code, airport_name, visit_date, notes, username, origin_iata, flight_number, distance_km)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+            (iata_code, airport_name, visit_date, notes, username, origin_iata, destination_iata, flight_number, distance_km)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
         );
 
         const statements = [];
@@ -4480,9 +5475,12 @@ export default {
         for (const v of visits) {
           const destCode = String(v.iata_code).trim().toUpperCase();
           const origCode = v.origin_iata ? String(v.origin_iata).trim().toUpperCase() : null;
+          const explicitDest = v.destination_iata
+            ? String(v.destination_iata).trim().toUpperCase()
+            : destCode;
           const destAirport = airportMap.get(destCode);
           if (!destAirport) {
-            return jsonResponse(
+            return respond(
               { error: `Invalid or unknown iata_code '${destCode}'. It must match an airport in /api/airports.` },
               { status: 400 }
             );
@@ -4490,35 +5488,51 @@ export default {
 
           const origAirport = origCode ? airportMap.get(origCode) : null;
           if (origCode && !origAirport) {
-            return jsonResponse(
+            return respond(
               { error: `Invalid or unknown origin_iata '${origCode}'. It must match an airport in /api/airports.` },
               { status: 400 }
             );
           }
 
-          const resolvedName = v.airport_name || (destAirport ? destAirport.name : null);
+          const routeDestAirport = airportMap.get(explicitDest) || destAirport;
+          const resolvedName = v.airport_name
+            ? String(v.airport_name).trim()
+            : destAirport.name || null;
           const distanceKm =
-            origAirport && destAirport
+            origAirport &&
+            routeDestAirport &&
+            origAirport.iata_code !== routeDestAirport.iata_code
               ? calculateDistanceKm(
                   origAirport.latitude,
                   origAirport.longitude,
-                  destAirport.latitude,
-                  destAirport.longitude
+                  routeDestAirport.latitude,
+                  routeDestAirport.longitude
                 )
               : null;
 
-          const resolvedUsername = user.username || v.username || null;
-          if (resolvedUsername) affectedUsers.add(resolvedUsername);
+          const resolvedUsername =
+            user.isAdmin && v.username
+              ? String(v.username).trim()
+              : user.username || null;
+          if (!resolvedUsername) {
+            return respond({ error: "Missing required field: username" }, { status: 400 });
+          }
+          affectedUsers.add(resolvedUsername);
+
+          const cleanFlight = v.flight_number
+            ? String(v.flight_number).trim().toUpperCase().replace(/\s+/g, "")
+            : null;
 
           statements.push(
             insertStmt.bind(
               destCode,
               resolvedName,
-              v.visit_date,
+              String(v.visit_date).trim(),
               v.notes || null,
               resolvedUsername,
               origCode,
-              v.flight_number || null,
+              explicitDest,
+              cleanFlight,
               distanceKm
             )
           );
@@ -4529,35 +5543,44 @@ export default {
 
         ctx.waitUntil(invalidateVisitCaches(cache, url.origin, [...affectedUsers]));
 
-        return jsonResponse({
+        return respond({
           success: true,
           inserted: totalInserted,
           batch_size: statements.length,
         });
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "POST /api/visits/batch", db);
       }
     }
 
     // =========================================================================
-    // PATCH or PUT /api/visits (or /api/visits/:id) - Edit/update a visit (Protected)
+    // PATCH or PUT /api/visits (or /api/visits/:id) - Edit/update a visit (Protected + Owner/Admin)
     // =========================================================================
     if (
       (request.method === "PATCH" || request.method === "PUT") &&
       (url.pathname === "/api/visits" || url.pathname.startsWith("/api/visits/"))
     ) {
-      const { user, errorResponse } = await authenticateRequest(request, env, db);
+      const { user, errorResponse } = await authenticateRequest(
+        request,
+        env,
+        db,
+        ctx,
+        "visits:write"
+      );
       if (errorResponse) return errorResponse;
+
+      const { data: body, errorResponse: jsonErr } = await parseJsonBody(request, db);
+      if (jsonErr) return jsonErr;
 
       try {
         const pathId = url.pathname.startsWith("/api/visits/")
           ? url.pathname.slice("/api/visits/".length)
           : null;
-        const body = await request.json();
-        const visitId = pathId || body.id;
+        const rawVisitId = pathId || body.id;
+        const visitId = Number(rawVisitId);
 
-        if (!visitId) {
-          return jsonResponse({ error: "Missing required field: id" }, { status: 400 });
+        if (!rawVisitId || !Number.isInteger(visitId) || visitId <= 0) {
+          return respond({ error: "Missing or invalid required field: id" }, { status: 400 });
         }
 
         const existing = await db
@@ -4566,7 +5589,40 @@ export default {
           .first();
 
         if (!existing) {
-          return jsonResponse({ error: "No record found with the provided id" }, { status: 404 });
+          return respond({ error: "No record found with the provided id" }, { status: 404 });
+        }
+
+        // Enforce ownership: regular users may only edit their own visits
+        if (!user.isAdmin && existing.username !== user.username) {
+          return respond(
+            { error: "Forbidden: You can only edit your own visits" },
+            { status: 403 }
+          );
+        }
+
+        if (body.visit_date !== undefined && !isValidIsoDate(body.visit_date)) {
+          return respond(
+            { error: "Invalid visit_date. Expected ISO calendar date YYYY-MM-DD" },
+            { status: 400 }
+          );
+        }
+
+        if (body.notes !== undefined && body.notes !== null && String(body.notes).length > MAX_NOTES_LENGTH) {
+          return respond(
+            { error: `Notes must not exceed ${MAX_NOTES_LENGTH} characters` },
+            { status: 400 }
+          );
+        }
+
+        if (
+          body.airport_name !== undefined &&
+          body.airport_name !== null &&
+          String(body.airport_name).length > MAX_NAME_LENGTH
+        ) {
+          return respond(
+            { error: `airport_name must not exceed ${MAX_NAME_LENGTH} characters` },
+            { status: 400 }
+          );
         }
 
         const nextIata = body.iata_code
@@ -4591,7 +5647,17 @@ export default {
               : null
             : existing.flight_number;
 
-        // If a flight_number is set and origin is missing, resolve the flight route
+        if (
+          nextFlightNumber &&
+          (nextFlightNumber.length > MAX_FLIGHT_NUMBER_LENGTH ||
+            !/^[A-Z0-9-]+$/.test(nextFlightNumber))
+        ) {
+          return respond(
+            { error: `Invalid flight_number (max ${MAX_FLIGHT_NUMBER_LENGTH} alphanumeric characters)` },
+            { status: 400 }
+          );
+        }
+
         if (
           nextFlightNumber &&
           body.origin_iata === undefined &&
@@ -4619,7 +5685,7 @@ export default {
         ]);
         const visitedAirport = airportMap.get(nextIata);
         if (!visitedAirport) {
-          return jsonResponse(
+          return respond(
             { error: `Invalid or unknown iata_code '${nextIata}'. It must match an airport in /api/airports.` },
             { status: 400 }
           );
@@ -4627,7 +5693,7 @@ export default {
 
         const origAirport = nextOrigin ? airportMap.get(nextOrigin) : null;
         if (nextOrigin && !origAirport) {
-          return jsonResponse(
+          return respond(
             { error: `Invalid or unknown origin_iata '${nextOrigin}'. It must match an airport in /api/airports.` },
             { status: 400 }
           );
@@ -4657,109 +5723,112 @@ export default {
             ? null
             : existing.distance_km ?? null;
 
-        const nextVisitDate = body.visit_date ?? existing.visit_date;
+        const nextVisitDate =
+          body.visit_date !== undefined ? String(body.visit_date).trim() : existing.visit_date;
         const nextNotes = body.notes !== undefined ? body.notes : existing.notes;
         const nextUsername =
-          user.username || (body.username !== undefined ? body.username : existing.username);
+          user.isAdmin && body.username
+            ? String(body.username).trim()
+            : existing.username;
 
-        let info;
-        try {
-          info = await db
-            .prepare(
-              `UPDATE airport_visits
-               SET iata_code = ?,
-                   airport_name = ?,
-                   visit_date = ?,
-                   notes = ?,
-                   username = ?,
-                   origin_iata = ?,
-                   destination_iata = ?,
-                   flight_number = ?,
-                   distance_km = ?
-               WHERE id = ?`
-            )
-            .bind(
-              nextIata,
-              nextAirportName,
-              nextVisitDate,
-              nextNotes,
-              nextUsername,
-              nextOrigin,
-              nextDestIata,
-              nextFlightNumber,
-              nextDistanceKm,
-              visitId
-            )
-            .run();
-        } catch {
-          try {
-            await db
-              .prepare("ALTER TABLE airport_visits ADD COLUMN destination_iata TEXT")
-              .run();
-          } catch {
-            // Ignore if column exists
-          }
-          info = await db
-            .prepare(
-              `UPDATE airport_visits
-               SET iata_code = ?,
-                   airport_name = ?,
-                   visit_date = ?,
-                   notes = ?,
-                   username = ?,
-                   origin_iata = ?,
-                   flight_number = ?,
-                   distance_km = ?
-               WHERE id = ?`
-            )
-            .bind(
-              nextIata,
-              nextAirportName,
-              nextVisitDate,
-              nextNotes,
-              nextUsername,
-              nextOrigin,
-              nextFlightNumber,
-              nextDistanceKm,
-              visitId
-            )
-            .run();
-        }
+        const info = await db
+          .prepare(
+            `UPDATE airport_visits
+             SET iata_code = ?,
+                 airport_name = ?,
+                 visit_date = ?,
+                 notes = ?,
+                 username = ?,
+                 origin_iata = ?,
+                 destination_iata = ?,
+                 flight_number = ?,
+                 distance_km = ?
+             WHERE id = ?`
+          )
+          .bind(
+            nextIata,
+            nextAirportName,
+            nextVisitDate,
+            nextNotes,
+            nextUsername,
+            nextOrigin,
+            nextDestIata,
+            nextFlightNumber,
+            nextDistanceKm,
+            visitId
+          )
+          .run();
 
         ctx.waitUntil(
           invalidateVisitCaches(cache, url.origin, [existing.username, nextUsername])
         );
 
-        return jsonResponse({
+        return respond({
           success: true,
-          id: Number(visitId),
+          id: visitId,
           changes: info.meta.changes,
           distance_km: nextDistanceKm,
         });
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "PATCH /api/visits", db);
       }
     }
 
     // =========================================================================
-    // DELETE /api/visits (or /api/visits/:id) - Protected delete access
+    // DELETE /api/visits (or /api/visits/:id) - Protected delete access (Owner/Admin)
     // =========================================================================
     if (
       request.method === "DELETE" &&
       (url.pathname === "/api/visits" || url.pathname.startsWith("/api/visits/"))
     ) {
-      const { errorResponse } = await authenticateRequest(request, env, db);
+      const { user, errorResponse } = await authenticateRequest(
+        request,
+        env,
+        db,
+        ctx,
+        "visits:write"
+      );
       if (errorResponse) return errorResponse;
+
+      let body = {};
+      if (!url.pathname.startsWith("/api/visits/")) {
+        const { data: parsedBody, errorResponse: jsonErr } = await parseJsonBody(
+          request,
+          db,
+          { optional: true }
+        );
+        if (jsonErr) return jsonErr;
+        body = parsedBody;
+      }
 
       try {
         const pathId = url.pathname.startsWith("/api/visits/")
           ? url.pathname.slice("/api/visits/".length)
           : null;
-        const body = pathId ? {} : await request.json();
-        const id = pathId || body.id;
+        const rawId = pathId || url.searchParams.get("id") || body.id;
+        const id = Number(rawId);
 
-        if (!id) {
-          return jsonResponse({ error: "Missing required field: id" }, { status: 400 });
+        if (!rawId || !Number.isInteger(id) || id <= 0) {
+          return respond({ error: "Missing or invalid required field: id" }, { status: 400 });
+        }
+
+        const existing = await db
+          .prepare("SELECT id, username FROM airport_visits WHERE id = ?")
+          .bind(id)
+          .first();
+
+        if (!existing) {
+          return respond(
+            { error: "No record found with the provided id" },
+            { status: 404 }
+          );
+        }
+
+        if (!user.isAdmin && existing.username !== user.username) {
+          return respond(
+            { error: "Forbidden: You can only delete your own visits" },
+            { status: 403 }
+          );
         }
 
         const info = await db
@@ -4767,24 +5836,24 @@ export default {
           .bind(id)
           .run();
 
-        if (info.meta.changes === 0) {
-          return jsonResponse(
-            { error: "No record found with the provided id" },
-            { status: 404 }
-          );
-        }
+        ctx.waitUntil(invalidateVisitCaches(cache, url.origin, [existing.username]));
 
-        ctx.waitUntil(invalidateVisitCaches(cache, url.origin));
-
-        return jsonResponse({ success: true, changes: info.meta.changes });
+        return respond({ success: true, changes: info.meta.changes });
       } catch (err) {
-        return jsonResponse({ error: err.message }, { status: 500 });
+        return serverErrorResponse(err, "DELETE /api/visits", db);
       }
     }
 
-    return new Response(
-      "Airport Tracker API is running. Endpoints: POST /api/login, POST /api/2fa/totp/setup, POST /api/webauthn/*, GET/POST/PATCH/DELETE /api/visits, GET /api/stats, GET/POST /api/airports",
-      { status: 200, headers: CORS_HEADERS }
+    if (request.method === "GET" && (url.pathname === "/" || url.pathname === "")) {
+      return new Response(
+        "Airport Tracker API is running. Endpoints: POST /api/login, POST /api/2fa/totp/setup, POST /api/webauthn/*, GET/POST/PATCH/DELETE /api/visits, GET /api/stats, GET/POST /api/airports",
+        { status: 200, headers: CORS_HEADERS }
+      );
+    }
+
+    return respond(
+      { error: `Endpoint not found: ${request.method} ${url.pathname}` },
+      { status: 404 }
     );
   },
 };

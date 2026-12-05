@@ -16,7 +16,7 @@
 			"invocation_logs": true
 		},
 		"traces": {
-			"enabled": false
+			"enabled": true
 		}
 	},
 	"previews": {
@@ -31,6 +31,24 @@
 				"database_name": "airport-db",
 				"database_id": "5053fd79-d967-4875-a9bf-9aff4b3549b5"
 			}
+		],
+		"ratelimits": [
+			{
+				"name": "AUTH_RATE_LIMITER",
+				"namespace_id": "1001",
+				"simple": {
+					"limit": 30,
+					"period": 60
+				}
+			},
+			{
+				"name": "FLIGHT_LOOKUP_LIMITER",
+				"namespace_id": "1002",
+				"simple": {
+					"limit": 60,
+					"period": 60
+				}
+			}
 		]
 	},
 	"vars": {
@@ -43,6 +61,24 @@
 		"binding": "DB",
 		"database_name": "airport-db",
 		"database_id": "5053fd79-d967-4875-a9bf-9aff4b3549b5"
+		}
+	],
+	"ratelimits": [
+		{
+			"name": "AUTH_RATE_LIMITER",
+			"namespace_id": "1001",
+			"simple": {
+				"limit": 30,
+				"period": 60
+			}
+		},
+		{
+			"name": "FLIGHT_LOOKUP_LIMITER",
+			"namespace_id": "1002",
+			"simple": {
+				"limit": 60,
+				"period": 60
+			}
 		}
 	],
 	"upload_source_maps": true

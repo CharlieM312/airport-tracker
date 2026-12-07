@@ -64,12 +64,103 @@ const MAX_FLIGHT_NUMBER_LENGTH = 16;
 const VALID_API_KEY_SCOPES = ["visits:write", "account:read", "account:write", "admin"];
 const DEFAULT_API_KEY_SCOPES = ["visits:write", "account:read"];
 
-const CORS_HEADERS = {
-  "Access-Control-Allow-Origin": "*",
+const DEFAULT_ALLOWED_ORIGINS = [
+  "https://charlie-meader.com",
+  "https://www.charlie-meader.com",
+];
+
+const RESTRICTED_BASE_HEADERS = {
   "Access-Control-Allow-Methods": "GET, POST, PATCH, PUT, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization, x-d1-bookmark",
   "Access-Control-Expose-Headers": "x-d1-bookmark, x-next-cursor",
+  "X-Content-Type-Options": "nosniff",
 };
+
+const PUBLIC_CORS_HEADERS = {
+  ...RESTRICTED_BASE_HEADERS,
+  "Access-Control-Allow-Origin": "*",
+};
+
+function isPublicReadRoute(method, pathname) {
+  const upperMethod = String(method || "").toUpperCase();
+  if (upperMethod !== "GET" && upperMethod !== "HEAD") {
+    return false;
+  }
+  return (
+    pathname === "/" ||
+    pathname === "" ||
+    pathname === "/api/health" ||
+    pathname === "/api/visits" ||
+    pathname === "/api/visits/airports" ||
+    pathname === "/api/stats" ||
+    pathname === "/api/airports" ||
+    pathname === "/api/flights" ||
+    pathname.startsWith("/api/flights/")
+  );
+}
+
+function isAllowedBrowserOrigin(originHeader, requestUrl, env) {
+  if (!originHeader) return false;
+  let parsedOrigin;
+  try {
+    parsedOrigin = new URL(String(originHeader).trim());
+  } catch {
+    return false;
+  }
+
+  if (parsedOrigin.protocol !== "https:" && parsedOrigin.protocol !== "http:") {
+    return false;
+  }
+
+  // Allow same-origin requests
+  if (requestUrl && parsedOrigin.origin === requestUrl.origin) {
+    return true;
+  }
+
+  // Allow localhost / loopback development origins on any port
+  const host = parsedOrigin.hostname.toLowerCase();
+  if (host === "localhost" || host === "127.0.0.1" || host === "[::1]") {
+    return true;
+  }
+
+  const configuredList = env && env.ALLOWED_ORIGINS
+    ? String(env.ALLOWED_ORIGINS)
+        .split(",")
+        .map((o) => o.trim().replace(/\/+$/, "").toLowerCase())
+        .filter(Boolean)
+    : [];
+  const allowedSet = new Set([
+    ...DEFAULT_ALLOWED_ORIGINS.map((o) => o.toLowerCase()),
+    ...configuredList,
+  ]);
+
+  return allowedSet.has(parsedOrigin.origin.toLowerCase());
+}
+
+function attachCorsOriginHeaders(response, allowOriginValue) {
+  if (!allowOriginValue) {
+    return response;
+  }
+  if (
+    response.headers.get("Access-Control-Allow-Origin") === allowOriginValue &&
+    (allowOriginValue === "*" || response.headers.get("Vary") === "Origin")
+  ) {
+    return response;
+  }
+  const headers = new Headers(response.headers);
+  headers.set("Access-Control-Allow-Origin", allowOriginValue);
+  if (allowOriginValue !== "*") {
+    headers.set("Vary", "Origin");
+  }
+  if (!headers.has("X-Content-Type-Options")) {
+    headers.set("X-Content-Type-Options", "nosniff");
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
 
 class ClientHttpError extends Error {
   constructor(status, publicMessage) {
@@ -84,7 +175,8 @@ function jsonResponse(data, init = {}, db = null) {
   const bookmark =
     db && typeof db.getBookmark === "function" ? db.getBookmark() : null;
   const headers = {
-    ...CORS_HEADERS,
+    ...RESTRICTED_BASE_HEADERS,
+    "Cache-Control": "no-store",
     ...(bookmark ? { "x-d1-bookmark": bookmark } : {}),
     ...(init.headers || {}),
   };
@@ -2139,12 +2231,69 @@ async function verifyRecaptchaToken(
 
 export default {
   async fetch(request, env, ctx) {
-    // Handle CORS preflight requests
+    const url = new URL(request.url);
+    const originHeader = request.headers.get("Origin");
+
+    // Handle CORS preflight requests with route-aware Origin allowlisting
     if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: CORS_HEADERS });
+      const requestedMethod = (
+        request.headers.get("Access-Control-Request-Method") || "GET"
+      )
+        .trim()
+        .toUpperCase();
+      const requestedHeaders = (
+        request.headers.get("Access-Control-Request-Headers") || ""
+      ).toLowerCase();
+      const isPublicPreflight =
+        isPublicReadRoute(requestedMethod, url.pathname) &&
+        !requestedHeaders.includes("authorization");
+
+      if (isPublicPreflight) {
+        return new Response(null, { status: 204, headers: PUBLIC_CORS_HEADERS });
+      }
+
+      if (!originHeader) {
+        return new Response(null, { status: 204, headers: RESTRICTED_BASE_HEADERS });
+      }
+
+      if (!isAllowedBrowserOrigin(originHeader, url, env)) {
+        return jsonResponse(
+          { error: "Forbidden: Cross-origin preflight from untrusted origin blocked" },
+          { status: 403 }
+        );
+      }
+
+      return new Response(null, {
+        status: 204,
+        headers: {
+          ...RESTRICTED_BASE_HEADERS,
+          "Access-Control-Allow-Origin": originHeader,
+          Vary: "Origin",
+        },
+      });
     }
 
-    const url = new URL(request.url);
+    const publicRead = isPublicReadRoute(request.method, url.pathname);
+    let allowOriginValue = null;
+
+    if (publicRead) {
+      allowOriginValue = "*";
+    } else if (originHeader) {
+      if (!isAllowedBrowserOrigin(originHeader, url, env)) {
+        return jsonResponse(
+          { error: "Forbidden: Cross-origin request from untrusted origin blocked" },
+          { status: 403 }
+        );
+      }
+      allowOriginValue = originHeader;
+    }
+
+    const response = await handleRequest(request, env, ctx, url);
+    return attachCorsOriginHeaders(response, allowOriginValue);
+  },
+};
+
+async function handleRequest(request, env, ctx, url) {
     const cache = caches.default;
 
     // Use D1 Sessions API for Global Read Replication support (with fallback)
@@ -2153,7 +2302,7 @@ export default {
     const respond = (data, init = {}) => jsonResponse(data, init, db);
 
     const cacheHeaders = (extraHeaders = {}) => ({
-      ...CORS_HEADERS,
+      ...PUBLIC_CORS_HEADERS,
       "Cache-Control": "public, max-age=60, s-maxage=300, stale-while-revalidate=600",
       ...(typeof db.getBookmark === "function" && db.getBookmark()
         ? { "x-d1-bookmark": db.getBookmark() }
@@ -5847,7 +5996,7 @@ export default {
     if (request.method === "GET" && (url.pathname === "/" || url.pathname === "")) {
       return new Response(
         "Airport Tracker API is running. Endpoints: POST /api/login, POST /api/2fa/totp/setup, POST /api/webauthn/*, GET/POST/PATCH/DELETE /api/visits, GET /api/stats, GET/POST /api/airports",
-        { status: 200, headers: CORS_HEADERS }
+        { status: 200, headers: PUBLIC_CORS_HEADERS }
       );
     }
 
@@ -5855,5 +6004,4 @@ export default {
       { error: `Endpoint not found: ${request.method} ${url.pathname}` },
       { status: 404 }
     );
-  },
-};
+}

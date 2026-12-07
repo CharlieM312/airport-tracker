@@ -4,7 +4,7 @@ import {
 	waitOnExecutionContext,
 	SELF,
 } from "cloudflare:test";
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect } from "vitest";
 import worker from "../src";
 
 const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -137,124 +137,7 @@ async function buildAuthenticatorData(rpId, signCount = 1, userPresent = true) {
 	return authData;
 }
 
-async function initDatabase() {
-	await env.DB.batch([
-		env.DB.prepare(
-			`CREATE TABLE IF NOT EXISTS users (
-				id INTEGER PRIMARY KEY AUTOINCREMENT,
-				username TEXT NOT NULL UNIQUE,
-				password TEXT NOT NULL,
-				session_token TEXT,
-				totp_secret TEXT,
-				totp_pending_secret TEXT,
-				webauthn_challenge TEXT,
-				role TEXT NOT NULL DEFAULT 'user',
-				status TEXT NOT NULL DEFAULT 'approved',
-				email TEXT,
-				failed_login_attempts INTEGER NOT NULL DEFAULT 0,
-				locked_until INTEGER,
-				created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-			)`
-		),
-		env.DB.prepare(
-			`CREATE TABLE IF NOT EXISTS user_sessions (
-				id INTEGER PRIMARY KEY AUTOINCREMENT,
-				username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE ON UPDATE CASCADE,
-				token TEXT NOT NULL UNIQUE,
-				user_agent TEXT,
-				ip_address TEXT,
-				created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-				last_used_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-				expires_at INTEGER NOT NULL
-			)`
-		),
-		env.DB.prepare(
-			`CREATE TABLE IF NOT EXISTS user_api_keys (
-				id INTEGER PRIMARY KEY AUTOINCREMENT,
-				username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE ON UPDATE CASCADE,
-				label TEXT NOT NULL,
-				key_prefix TEXT NOT NULL,
-				key_hash TEXT NOT NULL UNIQUE,
-				scopes TEXT NOT NULL DEFAULT 'visits:write,account:read',
-				created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-				last_used_at DATETIME,
-				expires_at INTEGER
-			)`
-		),
-		env.DB.prepare(
-			`CREATE TABLE IF NOT EXISTS user_passkeys (
-				id INTEGER PRIMARY KEY AUTOINCREMENT,
-				username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE ON UPDATE CASCADE,
-				credential_id TEXT NOT NULL UNIQUE,
-				public_key TEXT NOT NULL,
-				label TEXT,
-				sign_count INTEGER NOT NULL DEFAULT 0,
-				created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-			)`
-		),
-		env.DB.prepare(
-			`CREATE TABLE IF NOT EXISTS user_oauth_accounts (
-				id INTEGER PRIMARY KEY AUTOINCREMENT,
-				username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE ON UPDATE CASCADE,
-				provider TEXT NOT NULL,
-				provider_user_id TEXT NOT NULL,
-				email TEXT,
-				display_name TEXT,
-				created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-				UNIQUE(provider, provider_user_id)
-			)`
-		),
-		env.DB.prepare(
-			`CREATE TABLE IF NOT EXISTS oauth_states (
-				state TEXT PRIMARY KEY,
-				provider TEXT NOT NULL,
-				redirect_uri TEXT,
-				link_username TEXT,
-				created_at INTEGER NOT NULL
-			)`
-		),
-		env.DB.prepare(
-			`CREATE TABLE IF NOT EXISTS airports (
-				iata_code TEXT PRIMARY KEY,
-				name TEXT NOT NULL,
-				city TEXT,
-				country TEXT,
-				latitude REAL NOT NULL,
-				longitude REAL NOT NULL
-			)`
-		),
-		env.DB.prepare(
-			`CREATE TABLE IF NOT EXISTS airport_visits (
-				id INTEGER PRIMARY KEY AUTOINCREMENT,
-				iata_code TEXT NOT NULL,
-				airport_name TEXT,
-				visit_date TEXT NOT NULL,
-				username TEXT NOT NULL,
-				notes TEXT,
-				origin_iata TEXT,
-				destination_iata TEXT,
-				flight_number TEXT,
-				distance_km REAL,
-				created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-			)`
-		),
-		env.DB.prepare(
-			`CREATE INDEX IF NOT EXISTS idx_airports_lat_lon ON airports (latitude, longitude)`
-		),
-		env.DB.prepare(
-			`CREATE INDEX IF NOT EXISTS idx_visits_date_id ON airport_visits (visit_date DESC, id DESC)`
-		),
-		env.DB.prepare(
-			`CREATE INDEX IF NOT EXISTS idx_visits_user_date_id ON airport_visits (username, visit_date DESC, id DESC)`
-		),
-	]);
-}
-
 describe("airport tracker worker", () => {
-	beforeEach(async () => {
-		await initDatabase();
-	});
-
 	it("responds with my message (unit style)", async () => {
 		const request = new Request("http://example.com");
 		const ctx = createExecutionContext();
@@ -1323,5 +1206,100 @@ describe("airport tracker worker", () => {
 
 		const badCoordsRes = await SELF.fetch("http://example.com/api/airports?lat=99&lon=200");
 		expect(badCoordsRes.status).toBe(400);
+	});
+
+	it("applies real D1 migrations from migrations/*.sql and enforces no-store, nosniff, and CORS Origin allowlisting", async () => {
+		// 1. Verify real SQL migrations (0001..0008) were applied via applyD1Migrations
+		const { results: appliedMigrations } = await env.DB.prepare(
+			"SELECT name FROM d1_migrations ORDER BY id ASC"
+		).all();
+		expect(appliedMigrations.map((m) => m.name)).toEqual([
+			"0001_init.sql",
+			"0002_add_indexes.sql",
+			"0003_users_and_sessions.sql",
+			"0004_airports_and_flights.sql",
+			"0005_2fa_and_webauthn.sql",
+			"0006_oauth_and_admin_approval.sql",
+			"0007_security_hardening.sql",
+			"0008_api_hardening_and_indexes.sql",
+		]);
+
+		// Seeded airports from 0004_airports_and_flights.sql exist out of the box
+		const seededLhr = await env.DB.prepare(
+			"SELECT iata_code, city FROM airports WHERE iata_code = 'LHR'"
+		).first();
+		expect(seededLhr?.city).toBe("London");
+
+		// 2. Public GET routes retain wildcard CORS and edge Cache-Control + X-Content-Type-Options: nosniff
+		const publicGet = await SELF.fetch("http://example.com/api/airports?code=LHR", {
+			headers: { Origin: "https://external-portfolio.example" },
+		});
+		expect(publicGet.status).toBe(200);
+		expect(publicGet.headers.get("Access-Control-Allow-Origin")).toBe("*");
+		expect(publicGet.headers.get("X-Content-Type-Options")).toBe("nosniff");
+		expect(publicGet.headers.get("Cache-Control")).toContain("public");
+
+		// 3. Auth/mutation endpoints set Cache-Control: no-store + nosniff and omit wildcard CORS when no Origin is sent
+		const nonBrowserAuth = await SELF.fetch("http://example.com/api/login", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ username: "nobody", password: "wrong" }),
+		});
+		expect(nonBrowserAuth.status).toBe(401);
+		expect(nonBrowserAuth.headers.get("Cache-Control")).toBe("no-store");
+		expect(nonBrowserAuth.headers.get("X-Content-Type-Options")).toBe("nosniff");
+		expect(nonBrowserAuth.headers.get("Access-Control-Allow-Origin")).toBeNull();
+
+		// 4. Allowed browser Origin (production domain & localhost) echoes Origin + Vary: Origin on preflight & auth calls
+		const allowedPreflight = await SELF.fetch("http://example.com/api/login", {
+			method: "OPTIONS",
+			headers: {
+				Origin: "https://charlie-meader.com",
+				"Access-Control-Request-Method": "POST",
+				"Access-Control-Request-Headers": "Content-Type, Authorization",
+			},
+		});
+		expect(allowedPreflight.status).toBe(204);
+		expect(allowedPreflight.headers.get("Access-Control-Allow-Origin")).toBe(
+			"https://charlie-meader.com"
+		);
+		expect(allowedPreflight.headers.get("Vary")).toBe("Origin");
+
+		const allowedLocalLogin = await SELF.fetch("http://example.com/api/login", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Origin: "http://localhost:5173",
+			},
+			body: JSON.stringify({ username: "nobody", password: "wrong" }),
+		});
+		expect(allowedLocalLogin.status).toBe(401);
+		expect(allowedLocalLogin.headers.get("Access-Control-Allow-Origin")).toBe(
+			"http://localhost:5173"
+		);
+		expect(allowedLocalLogin.headers.get("Vary")).toBe("Origin");
+		expect(allowedLocalLogin.headers.get("Cache-Control")).toBe("no-store");
+
+		// 5. Untrusted browser Origin is blocked with 403 on both OPTIONS preflight and POST auth/write requests
+		const evilPreflight = await SELF.fetch("http://example.com/api/login", {
+			method: "OPTIONS",
+			headers: {
+				Origin: "https://evil-attacker.example",
+				"Access-Control-Request-Method": "POST",
+			},
+		});
+		expect(evilPreflight.status).toBe(403);
+		expect(evilPreflight.headers.get("Access-Control-Allow-Origin")).toBeNull();
+
+		const evilLogin = await SELF.fetch("http://example.com/api/login", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Origin: "https://evil-attacker.example",
+			},
+			body: JSON.stringify({ username: "CharlieM312", password: "password123" }),
+		});
+		expect(evilLogin.status).toBe(403);
+		expect(evilLogin.headers.get("Access-Control-Allow-Origin")).toBeNull();
 	});
 });

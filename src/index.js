@@ -89,6 +89,8 @@ function isPublicReadRoute(method, pathname) {
   return (
     pathname === "/" ||
     pathname === "" ||
+    pathname === "/api" ||
+    pathname === "/api/" ||
     pathname === "/api/health" ||
     pathname === "/api/visits" ||
     pathname === "/api/visits/airports" ||
@@ -5993,7 +5995,13 @@ async function handleRequest(request, env, ctx, url) {
       }
     }
 
-    if (request.method === "GET" && (url.pathname === "/" || url.pathname === "")) {
+    if (
+      request.method === "GET" &&
+      (url.pathname === "/" ||
+        url.pathname === "" ||
+        url.pathname === "/api" ||
+        url.pathname === "/api/")
+    ) {
       return new Response(
         "Airport Tracker API is running. Endpoints: POST /api/login, POST /api/2fa/totp/setup, POST /api/webauthn/*, GET/POST/PATCH/DELETE /api/visits, GET /api/stats, GET/POST /api/airports",
         { status: 200, headers: PUBLIC_CORS_HEADERS }

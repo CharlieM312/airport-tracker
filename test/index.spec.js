@@ -1180,7 +1180,14 @@ describe("airport tracker worker", () => {
 		const afterDeleteRows = await afterDeleteRes.json();
 		expect(afterDeleteRows.some((r) => r.id === page1[0].id)).toBe(false);
 
-		// Health endpoint returns 200 JSON; unknown /api/* endpoint returns 404 JSON
+		// Root /api and /api/ return 200 welcome message; /api/health returns 200 JSON; unknown /api/* returns 404 JSON
+		const apiRootRes = await SELF.fetch("http://example.com/api");
+		expect(apiRootRes.status).toBe(200);
+		expect(await apiRootRes.text()).toContain("Airport Tracker API is running");
+
+		const apiRootSlashRes = await SELF.fetch("http://example.com/api/");
+		expect(apiRootSlashRes.status).toBe(200);
+
 		const healthRes = await SELF.fetch("http://example.com/api/health");
 		expect(healthRes.status).toBe(200);
 		expect((await healthRes.json()).status).toBe("ok");

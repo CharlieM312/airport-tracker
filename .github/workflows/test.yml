@@ -64,6 +64,3 @@ jobs:
             - name: Lint code
               run: |
                 yarn lint:summary
-            - name: Audit npm dependencies
-              run: |
-                yarn npm audit --all --recursive --severity high

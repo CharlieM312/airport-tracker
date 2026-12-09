@@ -34,5 +34,7 @@ npx wrangler deploy
 - `migrations/0005_2fa_and_webauthn.sql` — Adds `totp_secret`, `totp_pending_secret`, and `webauthn_challenge` to `users` and creates `user_passkeys` for Microsoft Authenticator (TOTP) and multiple YubiKeys/Passkeys (`WebAuthn`).
 - `migrations/0006_oauth_and_admin_approval.sql` — Adds `role`, `status` (`'pending' | 'approved' | 'rejected'`), and `email` to `users`, and creates `user_oauth_accounts` & `oauth_states` for GitHub, Google, Microsoft, and Apple OAuth with Admin Approval gating.
 - `migrations/0007_security_hardening.sql` — Adds brute-force lockout columns (`failed_login_attempts`, `locked_until`) to `users`, multi-device sessions (`user_sessions`), and SHA-256 hashed Personal Access Tokens (`user_api_keys`).
+- `migrations/0008_api_hardening_and_indexes.sql` — Adds least-privilege `scopes` to `user_api_keys`, WebAuthn `sign_count` cloning detection, and keyset/spatial indexes.
+- `migrations/0009_security_audit_fixes.sql` — Adds RFC 6238 `last_totp_step` OTP replay prevention, TTL-backed `webauthn_challenges` table, OIDC `nonce` binding on `oauth_states`, and clears legacy unrevokable `users.session_token` values.
 - `wrangler.jsonc` — Cloudflare Worker & D1 binding configuration.
 

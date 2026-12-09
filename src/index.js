@@ -54,6 +54,13 @@ const MAX_FAILED_LOGIN_ATTEMPTS = 5;
 const LOCKOUT_DURATION_MS = 15 * 60 * 1000; // 15 minutes
 const LAST_USED_UPDATE_INTERVAL_MS = 5 * 60 * 1000; // Throttle last_used_at writes to 5 minutes
 const OAUTH_STATE_TTL_MS = 15 * 60 * 1000; // 15 minutes
+const WEBAUTHN_CHALLENGE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const MAX_WEBAUTHN_CHALLENGES_PER_USER = 10;
+const MAX_PASSKEYS_PER_USER = 20;
+const MAX_JSON_BODY_BYTES = 256 * 1024; // 256 KB max JSON payload
+const DEFAULT_WEBAUTHN_RP_ID = "charlie-meader.com";
+const SESSION_COOKIE_NAME = "__Host-atk_session";
+const DUMMY_PASSWORD_SALT = new Uint8Array(16);
 const MAX_BATCH_SIZE = 100;
 const MAX_NOTES_LENGTH = 2000;
 const MAX_NAME_LENGTH = 200;
@@ -74,6 +81,11 @@ const RESTRICTED_BASE_HEADERS = {
   "Access-Control-Allow-Headers": "Content-Type, Authorization, x-d1-bookmark",
   "Access-Control-Expose-Headers": "x-d1-bookmark, x-next-cursor",
   "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+  "Strict-Transport-Security": "max-age=63072000; includeSubDomains; preload",
+  "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+  "Permissions-Policy": "geolocation=(), camera=(), microphone=()",
 };
 
 const PUBLIC_CORS_HEADERS = {
@@ -101,6 +113,16 @@ function isPublicReadRoute(method, pathname) {
   );
 }
 
+function isLoopbackHostname(hostname) {
+  const host = String(hostname || "").toLowerCase();
+  return (
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "[::1]" ||
+    host === "::1"
+  );
+}
+
 function isAllowedBrowserOrigin(originHeader, requestUrl, env) {
   if (!originHeader) return false;
   let parsedOrigin;
@@ -119,10 +141,20 @@ function isAllowedBrowserOrigin(originHeader, requestUrl, env) {
     return true;
   }
 
-  // Allow localhost / loopback development origins on any port
-  const host = parsedOrigin.hostname.toLowerCase();
-  if (host === "localhost" || host === "127.0.0.1" || host === "[::1]") {
-    return true;
+  // Only allow localhost / loopback origins when the Worker itself is running on loopback (`wrangler dev`)
+  // or when ALLOW_LOCALHOST_CORS="true" is explicitly enabled
+  if (isLoopbackHostname(parsedOrigin.hostname)) {
+    const serverIsLoopback = Boolean(
+      requestUrl && isLoopbackHostname(requestUrl.hostname)
+    );
+    const allowLocalFlag =
+      Boolean(env) &&
+      String(env.ALLOW_LOCALHOST_CORS || "").trim().toLowerCase() === "true";
+    return serverIsLoopback || allowLocalFlag;
+  }
+
+  if (parsedOrigin.protocol !== "https:") {
+    return false;
   }
 
   const configuredList = env && env.ALLOWED_ORIGINS
@@ -153,6 +185,7 @@ function attachCorsOriginHeaders(response, allowOriginValue) {
   headers.set("Access-Control-Allow-Origin", allowOriginValue);
   if (allowOriginValue !== "*") {
     headers.set("Vary", "Origin");
+    headers.set("Access-Control-Allow-Credentials", "true");
   }
   if (!headers.has("X-Content-Type-Options")) {
     headers.set("X-Content-Type-Options", "nosniff");
@@ -202,10 +235,75 @@ function serverErrorResponse(err, contextLabel, db = null) {
   return jsonResponse({ error: "Internal server error" }, { status: 500 }, db);
 }
 
-async function parseJsonBody(request, db, { optional = false, allowArray = false } = {}) {
+async function parseJsonBody(
+  request,
+  db,
+  { optional = false, allowArray = false, maxBytes = MAX_JSON_BODY_BYTES } = {}
+) {
+  const contentLengthHeader = request.headers.get("Content-Length");
+  if (contentLengthHeader != null && contentLengthHeader !== "") {
+    const declaredBytes = Number(contentLengthHeader);
+    if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+      return {
+        data: null,
+        errorResponse: jsonResponse(
+          { error: `Request body exceeds maximum allowed size (${Math.round(maxBytes / 1024)} KB)` },
+          { status: 413 },
+          db
+        ),
+      };
+    }
+  }
+
   let rawText = "";
   try {
-    rawText = await request.text();
+    if (request.body && typeof request.body.getReader === "function") {
+      const reader = request.body.getReader();
+      const chunks = [];
+      let totalBytes = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            try {
+              await reader.cancel();
+            } catch {
+              // Ignore stream cancel errors
+            }
+            return {
+              data: null,
+              errorResponse: jsonResponse(
+                { error: `Request body exceeds maximum allowed size (${Math.round(maxBytes / 1024)} KB)` },
+                { status: 413 },
+                db
+              ),
+            };
+          }
+          chunks.push(value);
+        }
+      }
+      const merged = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      rawText = new TextDecoder().decode(merged);
+    } else {
+      rawText = await request.text();
+      if (new TextEncoder().encode(rawText).byteLength > maxBytes) {
+        return {
+          data: null,
+          errorResponse: jsonResponse(
+            { error: `Request body exceeds maximum allowed size (${Math.round(maxBytes / 1024)} KB)` },
+            { status: 413 },
+            db
+          ),
+        };
+      }
+    }
   } catch {
     return {
       data: null,
@@ -270,14 +368,35 @@ async function fetchWithTimeout(resource, options = {}, timeoutMs = 4000) {
   }
 }
 
+function normalizeIpForRateLimit(rawIp) {
+  const trimmed = String(rawIp || "").trim();
+  if (!trimmed) return "local";
+  const noZone = trimmed.split("%")[0];
+  if (!noZone.includes(":")) return noZone;
+  const halves = noZone.toLowerCase().split("::");
+  if (halves.length > 2) return noZone.toLowerCase();
+  const left = halves[0] ? halves[0].split(":").filter(Boolean) : [];
+  const right =
+    halves.length === 2 && halves[1]
+      ? halves[1].split(":").filter(Boolean)
+      : [];
+  if (right.length > 0 && right[right.length - 1].includes(".")) {
+    return noZone.toLowerCase();
+  }
+  const missing = Math.max(0, 8 - (left.length + right.length));
+  const prefix = [...left, ...Array(missing).fill("0"), ...right].slice(0, 4);
+  if (prefix.length < 4) return noZone.toLowerCase();
+  return `${prefix.map((h) => h.padStart(4, "0")).join(":")}::/64`;
+}
+
 async function enforceRateLimit(request, limiterBinding, prefix, db = null) {
   if (!limiterBinding || typeof limiterBinding.limit !== "function") {
     return null;
   }
-  const clientIp =
-    request.headers.get("CF-Connecting-IP") ||
-    request.headers.get("X-Forwarded-For") ||
-    "anonymous";
+  // Never trust spoofable X-Forwarded-For headers for rate-limit bucketing
+  const clientIp = normalizeIpForRateLimit(
+    request.headers.get("CF-Connecting-IP")
+  );
   try {
     const { success } = await limiterBinding.limit({
       key: `${prefix}:${clientIp}`,
@@ -290,9 +409,15 @@ async function enforceRateLimit(request, limiterBinding, prefix, db = null) {
       );
     }
   } catch {
-    // Fail open if rate limit binding encounters a local preview error
+    // Fail open only if rate limit binding encounters a local preview error
   }
   return null;
+}
+
+function isValidD1Bookmark(bookmark) {
+  if (!bookmark || typeof bookmark !== "string") return false;
+  const str = bookmark.trim();
+  return str.length > 0 && str.length <= 128 && /^[a-zA-Z0-9._:-]+$/.test(str);
 }
 
 function isValidIsoDate(dateStr) {
@@ -406,17 +531,63 @@ async function generateTotpCode(secretBase32, counter) {
   return String(binary % 1_000_000).padStart(6, "0");
 }
 
-async function verifyTotp(secretBase32, code) {
+async function timingSafeBytesEqual(bytesA, bytesB) {
+  if (!(bytesA instanceof Uint8Array) || !(bytesB instanceof Uint8Array)) {
+    return false;
+  }
+  const [digestA, digestB] = await Promise.all([
+    crypto.subtle.digest("SHA-256", bytesA),
+    crypto.subtle.digest("SHA-256", bytesB),
+  ]);
+  let equalDigests = false;
+  if (typeof crypto.subtle.timingSafeEqual === "function") {
+    equalDigests = crypto.subtle.timingSafeEqual(digestA, digestB);
+  } else {
+    const viewA = new Uint8Array(digestA);
+    const viewB = new Uint8Array(digestB);
+    let diff = 0;
+    for (let i = 0; i < viewA.length; i++) {
+      diff |= viewA[i] ^ viewB[i];
+    }
+    equalDigests = diff === 0;
+  }
+  return bytesA.byteLength === bytesB.byteLength && equalDigests;
+}
+
+async function timingSafeStringEqual(strA, strB) {
+  if (typeof strA !== "string" || typeof strB !== "string") {
+    return false;
+  }
+  const enc = new TextEncoder();
+  return timingSafeBytesEqual(enc.encode(strA), enc.encode(strB));
+}
+
+async function verifyTotpWithStep(secretBase32, code, lastAcceptedStep = null) {
   const cleanCode = String(code || "").trim();
-  if (!/^\d{6}$/.test(cleanCode)) return false;
+  if (!/^\d{6}$/.test(cleanCode)) {
+    return { valid: false, matchedStep: null, replayed: false };
+  }
   const currentStep = Math.floor(Date.now() / 30000);
-  // Allow +/- 1 time step (30s window) for clock drift
+  let matchedStep = null;
+  // Evaluate all +/- 1 time steps (30s window) without early short-circuiting
   for (const offset of [-1, 0, 1]) {
-    if ((await generateTotpCode(secretBase32, currentStep + offset)) === cleanCode) {
-      return true;
+    const step = currentStep + offset;
+    const expected = await generateTotpCode(secretBase32, step);
+    if ((await timingSafeStringEqual(expected, cleanCode)) && matchedStep === null) {
+      matchedStep = step;
     }
   }
-  return false;
+  if (matchedStep === null) {
+    return { valid: false, matchedStep: null, replayed: false };
+  }
+  if (
+    lastAcceptedStep != null &&
+    Number.isFinite(Number(lastAcceptedStep)) &&
+    matchedStep <= Number(lastAcceptedStep)
+  ) {
+    return { valid: false, matchedStep: null, replayed: true };
+  }
+  return { valid: true, matchedStep, replayed: false };
 }
 
 function base64UrlToBytes(base64Url) {
@@ -484,6 +655,14 @@ async function hashPassword(plainPassword, saltBytes = null, iterations = PBKDF2
   )}`;
 }
 
+async function performDummyPasswordHash(inputPassword) {
+  try {
+    await hashPassword(String(inputPassword || "dummy"), DUMMY_PASSWORD_SALT, PBKDF2_ITERATIONS);
+  } catch {
+    // Non-fatal timing equalization helper
+  }
+}
+
 /**
  * Verify a user's password against either a PBKDF2 hash or a legacy plaintext password.
  * Automatically upgrades legacy plaintext passwords in D1 to PBKDF2-SHA256 upon successful verification.
@@ -500,16 +679,11 @@ async function verifyUserPassword(db, user, inputPassword) {
     const iterations = parseInt(parts[1], 10) || PBKDF2_ITERATIONS;
     const salt = base64UrlToBytes(parts[2]);
     const expectedHash = await hashPassword(inputPassword, salt, iterations);
-    if (expectedHash.length !== stored.length) return false;
-    let diff = 0;
-    for (let i = 0; i < stored.length; i++) {
-      diff |= stored.charCodeAt(i) ^ expectedHash.charCodeAt(i);
-    }
-    return diff === 0;
+    return timingSafeStringEqual(stored, expectedHash);
   }
 
-  // Legacy plaintext comparison + automatic upgrade to PBKDF2-SHA256
-  if (stored === String(inputPassword)) {
+  // Constant-time legacy plaintext comparison + automatic upgrade to PBKDF2-SHA256
+  if (await timingSafeStringEqual(stored, String(inputPassword))) {
     try {
       const upgradedHash = await hashPassword(inputPassword);
       await db
@@ -549,18 +723,33 @@ function derToP1363Signature(derBytes) {
 }
 
 /**
- * Determine the Relying Party ID (rpId) from the browser Origin header (fallback to request URL hostname).
+ * Determine the pinned Relying Party ID (rpId) from env configuration or an explicitly allowlisted Origin.
+ * Never trusts unallowlisted Origin headers.
  */
-function getRpId(request, url) {
+function getRpId(request, url, env) {
+  if (env && env.WEBAUTHN_RP_ID) {
+    return String(env.WEBAUTHN_RP_ID).trim().toLowerCase();
+  }
   const origin = request.headers.get("Origin");
-  if (origin) {
+  if (origin && isAllowedBrowserOrigin(origin, url, env)) {
     try {
-      return new URL(origin).hostname;
+      const host = new URL(origin).hostname.toLowerCase();
+      if (host === `www.${DEFAULT_WEBAUTHN_RP_ID}`) {
+        return DEFAULT_WEBAUTHN_RP_ID;
+      }
+      return host;
     } catch {
-      // Fallback to url.hostname
+      // Fallback below
     }
   }
-  return url.hostname;
+  if (url && isLoopbackHostname(url.hostname)) {
+    return url.hostname.toLowerCase();
+  }
+  if (url && isAllowedBrowserOrigin(url.origin, null, env)) {
+    const host = url.hostname.toLowerCase();
+    return host === `www.${DEFAULT_WEBAUTHN_RP_ID}` ? DEFAULT_WEBAUTHN_RP_ID : host;
+  }
+  return DEFAULT_WEBAUTHN_RP_ID;
 }
 
 /**
@@ -577,23 +766,235 @@ async function getUserPasskeys(db, username) {
 }
 
 /**
- * Validate WebAuthn clientData.origin against the expected Relying Party ID (rpId).
+ * Validate WebAuthn clientData.origin against both the browser origin allowlist and the pinned rpId.
  */
-function isValidWebAuthnOrigin(originStr, expectedRpId) {
+function isValidWebAuthnOrigin(originStr, expectedRpId, requestUrl, env) {
   if (!originStr || !expectedRpId) return false;
+  if (!isAllowedBrowserOrigin(originStr, requestUrl, env)) {
+    return false;
+  }
   try {
     const parsedOrigin = new URL(String(originStr));
-    const isLocalOrTest =
-      parsedOrigin.hostname === "localhost" ||
-      parsedOrigin.hostname === "127.0.0.1" ||
-      parsedOrigin.hostname === "example.com";
-    if (parsedOrigin.protocol !== "https:" && !isLocalOrTest) {
+    const isLocal = isLoopbackHostname(parsedOrigin.hostname);
+    if (parsedOrigin.protocol !== "https:" && !isLocal) {
       return false;
     }
-    return parsedOrigin.hostname.toLowerCase() === String(expectedRpId).toLowerCase();
+    const originHost = parsedOrigin.hostname.toLowerCase();
+    const rpHost = String(expectedRpId).toLowerCase();
+    return originHost === rpHost || originHost.endsWith(`.${rpHost}`);
   } catch {
     return false;
   }
+}
+
+/**
+ * Issue a single-use, 5-minute TTL WebAuthn challenge stored in `webauthn_challenges`.
+ */
+async function issueWebAuthnChallenge(
+  db,
+  username,
+  ceremony,
+  rpId,
+  passwordVerified = false
+) {
+  const nowMs = Date.now();
+  const expiresAt = nowMs + WEBAUTHN_CHALLENGE_TTL_MS;
+  const challenge = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+
+  await db.batch([
+    db.prepare("DELETE FROM webauthn_challenges WHERE expires_at < ?").bind(nowMs),
+    db
+      .prepare(
+        `DELETE FROM webauthn_challenges
+         WHERE username = ? AND challenge NOT IN (
+           SELECT challenge FROM webauthn_challenges
+           WHERE username = ?
+           ORDER BY created_at DESC
+           LIMIT ?
+         )`
+      )
+      .bind(username, username, MAX_WEBAUTHN_CHALLENGES_PER_USER - 1),
+    db
+      .prepare(
+        `INSERT INTO webauthn_challenges
+          (challenge, username, ceremony, rp_id, password_verified, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        challenge,
+        username,
+        ceremony,
+        rpId,
+        passwordVerified ? 1 : 0,
+        nowMs,
+        expiresAt
+      ),
+  ]);
+
+  return challenge;
+}
+
+/**
+ * Atomically consume and validate a single-use WebAuthn challenge from `webauthn_challenges`.
+ */
+async function consumeWebAuthnChallenge(db, username, challenge, expectedCeremony) {
+  if (!challenge || typeof challenge !== "string") {
+    return null;
+  }
+  const row = await db
+    .prepare(
+      "SELECT * FROM webauthn_challenges WHERE challenge = ? AND username = ? AND ceremony = ?"
+    )
+    .bind(challenge, username, expectedCeremony)
+    .first();
+
+  if (!row) {
+    return null;
+  }
+
+  await db
+    .prepare("DELETE FROM webauthn_challenges WHERE challenge = ?")
+    .bind(challenge)
+    .run();
+
+  if (Number(row.expires_at) < Date.now()) {
+    return null;
+  }
+  return row;
+}
+
+/**
+ * Minimal bounds-checked CBOR decoder for WebAuthn attestationObject and COSE_Key structures.
+ */
+function decodeCborItem(bytes, startOffset = 0, depth = 0) {
+  if (depth > 5 || startOffset >= bytes.length) {
+    throw new Error("CBOR bounds exceeded");
+  }
+  const initial = bytes[startOffset];
+  const majorType = initial >>> 5;
+  const addl = initial & 0x1f;
+  let cursor = startOffset + 1;
+  let lengthVal = 0;
+
+  if (addl < 24) {
+    lengthVal = addl;
+  } else if (addl === 24) {
+    if (cursor + 1 > bytes.length) throw new Error("CBOR truncated uint8");
+    lengthVal = bytes[cursor++];
+  } else if (addl === 25) {
+    if (cursor + 2 > bytes.length) throw new Error("CBOR truncated uint16");
+    lengthVal = (bytes[cursor] << 8) | bytes[cursor + 1];
+    cursor += 2;
+  } else if (addl === 26) {
+    if (cursor + 4 > bytes.length) throw new Error("CBOR truncated uint32");
+    lengthVal =
+      (bytes[cursor] * 0x1000000) +
+      ((bytes[cursor + 1] << 16) | (bytes[cursor + 2] << 8) | bytes[cursor + 3]);
+    cursor += 4;
+  } else {
+    throw new Error("Unsupported CBOR additional info");
+  }
+
+  if (majorType === 0) {
+    return { value: lengthVal, nextOffset: cursor };
+  }
+  if (majorType === 1) {
+    return { value: -1 - lengthVal, nextOffset: cursor };
+  }
+  if (majorType === 2) {
+    if (lengthVal > 8192 || cursor + lengthVal > bytes.length) {
+      throw new Error("CBOR byte string out of bounds");
+    }
+    return {
+      value: bytes.slice(cursor, cursor + lengthVal),
+      nextOffset: cursor + lengthVal,
+    };
+  }
+  if (majorType === 3) {
+    if (lengthVal > 8192 || cursor + lengthVal > bytes.length) {
+      throw new Error("CBOR text string out of bounds");
+    }
+    return {
+      value: new TextDecoder().decode(bytes.slice(cursor, cursor + lengthVal)),
+      nextOffset: cursor + lengthVal,
+    };
+  }
+  if (majorType === 4) {
+    if (lengthVal > 64) throw new Error("CBOR array too large");
+    const arr = [];
+    for (let i = 0; i < lengthVal; i++) {
+      const item = decodeCborItem(bytes, cursor, depth + 1);
+      arr.push(item.value);
+      cursor = item.nextOffset;
+    }
+    return { value: arr, nextOffset: cursor };
+  }
+  if (majorType === 5) {
+    if (lengthVal > 64) throw new Error("CBOR map too large");
+    const map = new Map();
+    for (let i = 0; i < lengthVal; i++) {
+      const k = decodeCborItem(bytes, cursor, depth + 1);
+      const v = decodeCborItem(bytes, k.nextOffset, depth + 1);
+      map.set(k.value, v.value);
+      cursor = v.nextOffset;
+    }
+    return { value: map, nextOffset: cursor };
+  }
+  throw new Error("Unsupported CBOR major type");
+}
+
+/**
+ * Convert a decoded COSE_Key Map (ES256 or RS256) into exported SPKI Uint8Array via Web Crypto.
+ */
+async function coseKeyMapToSpkiBytes(coseMap) {
+  if (!(coseMap instanceof Map)) return null;
+  const kty = coseMap.get(1);
+  const alg = coseMap.get(3);
+
+  // EC2 P-256 (ES256: kty = 2, alg = -7, crv = 1)
+  if (kty === 2 && (alg === -7 || alg == null) && coseMap.get(-1) === 1) {
+    const x = coseMap.get(-2);
+    const y = coseMap.get(-3);
+    if (!(x instanceof Uint8Array) || !(y instanceof Uint8Array) || x.length !== 32 || y.length !== 32) {
+      return null;
+    }
+    const key = await crypto.subtle.importKey(
+      "jwk",
+      {
+        kty: "EC",
+        crv: "P-256",
+        x: bytesToBase64Url(x),
+        y: bytesToBase64Url(y),
+      },
+      { name: "ECDSA", namedCurve: "P-256" },
+      true,
+      ["verify"]
+    );
+    return new Uint8Array(await crypto.subtle.exportKey("spki", key));
+  }
+
+  // RSA (RS256: kty = 3, alg = -257)
+  if (kty === 3 && (alg === -257 || alg == null)) {
+    const n = coseMap.get(-1);
+    const e = coseMap.get(-2);
+    if (!(n instanceof Uint8Array) || !(e instanceof Uint8Array) || n.length < 256) {
+      return null;
+    }
+    const key = await crypto.subtle.importKey(
+      "jwk",
+      {
+        kty: "RSA",
+        n: bytesToBase64Url(n),
+        e: bytesToBase64Url(e),
+      },
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      true,
+      ["verify"]
+    );
+    return new Uint8Array(await crypto.subtle.exportKey("spki", key));
+  }
+
+  return null;
 }
 
 /**
@@ -633,9 +1034,14 @@ async function validateWebAuthnPublicKey(publicKeyBase64Url) {
 }
 
 /**
- * Verify authenticatorData rpIdHash (SHA-256(rpId)), User Present (UP) flag, and extract signCount.
+ * Verify authenticatorData rpIdHash (SHA-256(rpId)), User Present (UP) & optional User Verified (UV) flags,
+ * signCount, and (when AT flag 0x40 is set) attested credential ID and COSE public key.
  */
-async function verifyAuthenticatorData(authDataBytes, expectedRpId) {
+async function verifyAuthenticatorData(
+  authDataBytes,
+  expectedRpId,
+  { requireUserVerification = false } = {}
+) {
   if (!authDataBytes || authDataBytes.length < 37) {
     return { ok: false, error: "Invalid authenticatorData length" };
   }
@@ -645,32 +1051,70 @@ async function verifyAuthenticatorData(authDataBytes, expectedRpId) {
       new TextEncoder().encode(String(expectedRpId))
     )
   );
-  let hashDiff = 0;
-  for (let i = 0; i < 32; i++) {
-    hashDiff |= authDataBytes[i] ^ expectedRpIdHash[i];
-  }
-  if (hashDiff !== 0) {
+  if (!(await timingSafeBytesEqual(authDataBytes.slice(0, 32), expectedRpIdHash))) {
     return { ok: false, error: "WebAuthn rpIdHash mismatch" };
   }
   const flags = authDataBytes[32];
   const userPresent = (flags & 0x01) !== 0;
+  const userVerified = (flags & 0x04) !== 0;
+  const hasAttestedCredData = (flags & 0x40) !== 0;
+
   if (!userPresent) {
     return { ok: false, error: "WebAuthn User Present (UP) flag not set" };
   }
+  if (requireUserVerification && !userVerified) {
+    return {
+      ok: false,
+      error: "WebAuthn User Verification (PIN or biometric) is required for passwordless sign-in",
+    };
+  }
+
   const view = new DataView(
     authDataBytes.buffer,
     authDataBytes.byteOffset,
     authDataBytes.byteLength
   );
   const signCount = view.getUint32(33, false);
-  return { ok: true, signCount };
+
+  let attestedCredentialId = null;
+  let attestedSpkiBytes = null;
+  if (hasAttestedCredData) {
+    if (authDataBytes.length < 55) {
+      return { ok: false, error: "Truncated WebAuthn attestedCredentialData" };
+    }
+    const credIdLen = view.getUint16(53, false);
+    if (credIdLen === 0 || credIdLen > 1023 || authDataBytes.length < 55 + credIdLen + 1) {
+      return { ok: false, error: "Invalid WebAuthn attested credentialIdLength" };
+    }
+    attestedCredentialId = bytesToBase64Url(
+      authDataBytes.slice(55, 55 + credIdLen)
+    );
+    try {
+      const coseDecoded = decodeCborItem(authDataBytes, 55 + credIdLen);
+      attestedSpkiBytes = await coseKeyMapToSpkiBytes(coseDecoded.value);
+      if (!attestedSpkiBytes) {
+        return { ok: false, error: "Unsupported attested WebAuthn COSE public key algorithm" };
+      }
+    } catch {
+      return { ok: false, error: "Invalid WebAuthn attested COSE public key encoding" };
+    }
+  }
+
+  return {
+    ok: true,
+    signCount,
+    userVerified,
+    attestedCredentialId,
+    attestedSpkiBytes,
+  };
 }
 
-const SUPPORTED_OAUTH_PROVIDERS = ["github", "google", "microsoft"];
+const SUPPORTED_OAUTH_PROVIDERS = ["github", "google", "microsoft", "apple"];
 
 const OIDC_JWKS_ENDPOINTS = {
   google: "https://www.googleapis.com/oauth2/v3/certs",
-  microsoft: "https://login.microsoftonline.com/common/discovery/v2.0/keys"
+  microsoft: "https://login.microsoftonline.com/common/discovery/v2.0/keys",
+  apple: "https://appleid.apple.com/auth/keys",
 };
 
 const JWKS_CACHE = new Map();
@@ -749,20 +1193,46 @@ async function clearFailedLoginAttempts(db, username) {
   }
 }
 
+function buildSessionCookieHeader(request, token, maxAgeSeconds = Math.floor(SESSION_TTL_MS / 1000)) {
+  try {
+    const reqUrl = new URL(request.url);
+    if (reqUrl.protocol !== "https:") {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  if (!token) {
+    return `${SESSION_COOKIE_NAME}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0`;
+  }
+  return `${SESSION_COOKIE_NAME}=${token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${maxAgeSeconds}`;
+}
+
+function readCookieValue(cookieHeader, targetName) {
+  if (!cookieHeader) return null;
+  for (const part of String(cookieHeader).split(";")) {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx === -1) continue;
+    const name = part.slice(0, eqIdx).trim();
+    if (name === targetName) {
+      return part.slice(eqIdx + 1).trim() || null;
+    }
+  }
+  return null;
+}
+
 /**
- * Create a new multi-device session row in `user_sessions` (and update `users.session_token` for compatibility)
- * in a single atomic D1 `db.batch()` round-trip.
+ * Create a new multi-device session row in `user_sessions` storing only the SHA-256 hash of the token
+ * (and ensuring legacy `users.session_token` is cleared so session revocation cannot be bypassed).
  */
 async function createUserSession(db, request, username) {
   const sessionToken = crypto.randomUUID();
+  const tokenHash = await sha256Hex(sessionToken);
   const nowMs = Date.now();
   const expiresAt = nowMs + SESSION_TTL_MS;
   const userAgent =
     (request.headers.get("User-Agent") || "Browser").slice(0, 255);
-  const ipAddress =
-    request.headers.get("CF-Connecting-IP") ||
-    request.headers.get("X-Forwarded-For") ||
-    null;
+  const ipAddress = request.headers.get("CF-Connecting-IP") || null;
 
   await db.batch([
     db.prepare("DELETE FROM user_sessions WHERE expires_at < ?").bind(nowMs),
@@ -771,13 +1241,13 @@ async function createUserSession(db, request, username) {
         `INSERT INTO user_sessions (username, token, user_agent, ip_address, expires_at)
          VALUES (?, ?, ?, ?, ?)`
       )
-      .bind(username, sessionToken, userAgent, ipAddress, expiresAt),
+      .bind(username, tokenHash, userAgent, ipAddress, expiresAt),
     db
-      .prepare("UPDATE users SET session_token = ? WHERE username = ?")
-      .bind(sessionToken, username),
+      .prepare("UPDATE users SET session_token = NULL WHERE username = ? AND session_token IS NOT NULL")
+      .bind(username),
   ]);
 
-  return { token: sessionToken, expires_at: expiresAt };
+  return { token: sessionToken, tokenHash, expires_at: expiresAt };
 }
 
 /**
@@ -861,6 +1331,9 @@ async function getProviderJwks(provider, env, forceRefresh = false) {
  * Verify a JWS signature against a candidate JWK using Web Crypto (`RS256` or `ES256`).
  */
 async function verifyJwtSignatureWithJwk(alg, jwk, signingInputBytes, sigBytes) {
+  if (!jwk || (jwk.use && jwk.use !== "sig")) {
+    return false;
+  }
   if (alg === "RS256" && jwk.kty === "RSA" && jwk.n && jwk.e) {
     const cryptoKey = await crypto.subtle.importKey(
       "jwk",
@@ -877,10 +1350,16 @@ async function verifyJwtSignatureWithJwk(alg, jwk, signingInputBytes, sigBytes) 
     );
   }
 
-  if (alg === "ES256" && jwk.kty === "EC" && jwk.x && jwk.y) {
+  if (
+    alg === "ES256" &&
+    jwk.kty === "EC" &&
+    (!jwk.crv || jwk.crv === "P-256") &&
+    jwk.x &&
+    jwk.y
+  ) {
     const cryptoKey = await crypto.subtle.importKey(
       "jwk",
-      { kty: "EC", crv: jwk.crv || "P-256", x: jwk.x, y: jwk.y },
+      { kty: "EC", crv: "P-256", x: jwk.x, y: jwk.y },
       { name: "ECDSA", namedCurve: "P-256" },
       false,
       ["verify"]
@@ -899,7 +1378,12 @@ async function verifyJwtSignatureWithJwk(alg, jwk, signingInputBytes, sigBytes) 
 /**
  * Cryptographically verify and validate an OpenID Connect JWT `id_token` (Google, Microsoft, Apple).
  */
-async function verifyAndDecodeIdToken(idToken, provider, env) {
+async function verifyAndDecodeIdToken(
+  idToken,
+  provider,
+  env,
+  expectedNonce = null
+) {
   const parts = String(idToken || "").trim().split(".");
   if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
     throw new ClientHttpError(400, "Invalid OIDC id_token format");
@@ -969,18 +1453,42 @@ async function verifyAndDecodeIdToken(idToken, provider, env) {
       ? env.APPLE_CLIENT_ID
       : null;
 
-  if (expectedClientId) {
-    const audList = Array.isArray(claims.aud)
-      ? claims.aud
-      : claims.aud
-      ? [claims.aud]
-      : [];
-    if (!audList.includes(expectedClientId)) {
-      throw new ClientHttpError(
-        401,
-        `OAuth id_token audience does not match configured ${provider} client ID`
-      );
-    }
+  // Fail closed whenever the provider's client_id is not configured so arbitrary third-party audiences are never accepted
+  if (!expectedClientId) {
+    throw new ClientHttpError(
+      503,
+      `${provider} OAuth client ID is not configured on this server`
+    );
+  }
+
+  const audList = Array.isArray(claims.aud)
+    ? claims.aud
+    : claims.aud
+    ? [claims.aud]
+    : [];
+  if (!audList.includes(expectedClientId)) {
+    throw new ClientHttpError(
+      401,
+      `OAuth id_token audience does not match configured ${provider} client ID`
+    );
+  }
+
+  if (
+    claims.nonce !== undefined &&
+    expectedNonce &&
+    !(await timingSafeStringEqual(String(claims.nonce), String(expectedNonce)))
+  ) {
+    throw new ClientHttpError(401, "OIDC id_token nonce does not match issued state");
+  }
+
+  if (
+    claims.email &&
+    (claims.email_verified === false || claims.email_verified === "false")
+  ) {
+    throw new ClientHttpError(
+      401,
+      `OAuth email address is not verified by ${provider}`
+    );
   }
 
   const signingInputBytes = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
@@ -1332,6 +1840,9 @@ async function renameUsernameInDb(db, oldUsername, rawNewUsername) {
     db
       .prepare("UPDATE user_api_keys SET username = ? WHERE username = ?")
       .bind(newUsername, oldUsername),
+    db
+      .prepare("UPDATE webauthn_challenges SET username = ? WHERE username = ?")
+      .bind(newUsername, oldUsername),
   ]);
 
   return { username: newUsername, changed: true };
@@ -1401,23 +1912,50 @@ function hasRequiredScope(user, requiredScope) {
 }
 
 /**
- * Verify Bearer token against `user_api_keys`, `user_sessions`, or `users.session_token` in D1
- * (with fallback to env.API_SECRET), enforcing optional API key scopes and throttled background tracking.
+ * Verify Bearer token (or CSRF-validated `__Host-atk_session` HttpOnly cookie) against
+ * `user_api_keys` or `user_sessions` in D1 (with constant-time fallback to env.API_SECRET),
+ * enforcing API key scopes and optional interactive-session-only restriction.
  */
-async function authenticateRequest(request, env, db, ctx = null, requiredScope = null) {
+async function authenticateRequest(
+  request,
+  env,
+  db,
+  ctx = null,
+  requiredScope = null,
+  { requireInteractiveSession = false } = {}
+) {
+  let token = null;
   const authHeader = request.headers.get("Authorization");
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
-    return {
-      user: null,
-      errorResponse: jsonResponse(
-        { error: "Unauthorized: Missing token" },
-        { status: 401 },
-        db
-      ),
-    };
+  if (authHeader && authHeader.startsWith("Bearer ")) {
+    token = authHeader.slice("Bearer ".length).trim();
+  } else {
+    const cookieToken = readCookieValue(
+      request.headers.get("Cookie"),
+      SESSION_COOKIE_NAME
+    );
+    if (cookieToken) {
+      const upperMethod = String(request.method || "GET").toUpperCase();
+      const originHeader = request.headers.get("Origin");
+      const reqUrl = new URL(request.url);
+      // Enforce Origin validation on state-changing requests authenticated via cookie (CSRF protection)
+      const csrfSafe =
+        upperMethod === "GET" ||
+        upperMethod === "HEAD" ||
+        (Boolean(originHeader) && isAllowedBrowserOrigin(originHeader, reqUrl, env));
+      if (!csrfSafe) {
+        return {
+          user: null,
+          errorResponse: jsonResponse(
+            { error: "Forbidden: Cross-site cookie request blocked (missing trusted Origin)" },
+            { status: 403 },
+            db
+          ),
+        };
+      }
+      token = cookieToken;
+    }
   }
 
-  const token = authHeader.slice("Bearer ".length).trim();
   if (!token) {
     return {
       user: null,
@@ -1439,6 +1977,20 @@ async function authenticateRequest(request, env, db, ctx = null, requiredScope =
 
   // 1. Check if token is a Personal Access Token / API key (`atk_...`) via a single JOIN query
   if (token.startsWith("atk_")) {
+    if (requireInteractiveSession) {
+      return {
+        user: null,
+        errorResponse: jsonResponse(
+          {
+            error:
+              "Forbidden: This security-sensitive action requires an interactive login session rather than an API key",
+          },
+          { status: 403 },
+          db
+        ),
+      };
+    }
+
     const keyHash = await sha256Hex(token);
     const joinedRow = await db
       .prepare(
@@ -1527,15 +2079,16 @@ async function authenticateRequest(request, env, db, ctx = null, requiredScope =
     return { user: joinedRow, errorResponse: null };
   }
 
-  // 2. Check multi-device `user_sessions` table via a single JOIN query
+  // 2. Check multi-device `user_sessions` table using SHA-256 token hash (with seamless auto-upgrade for pre-migration rows)
+  const tokenHash = await sha256Hex(token);
   const joinedSession = await db
     .prepare(
-      `SELECT u.*, s.id AS session_id, s.expires_at AS session_expires_at, s.last_used_at AS session_last_used_at
+      `SELECT u.*, s.id AS session_id, s.token AS stored_session_token, s.expires_at AS session_expires_at, s.last_used_at AS session_last_used_at
        FROM user_sessions s
        JOIN users u ON u.username = s.username
-       WHERE s.token = ?`
+       WHERE s.token = ? OR s.token = ?`
     )
-    .bind(token)
+    .bind(tokenHash, token)
     .first();
 
   if (joinedSession) {
@@ -1578,6 +2131,16 @@ async function authenticateRequest(request, env, db, ctx = null, requiredScope =
       };
     }
 
+    // Auto-migrate any pre-hardening raw token row in `user_sessions` to its SHA-256 hash
+    if (joinedSession.stored_session_token === token && token !== tokenHash) {
+      scheduleBackground(
+        db
+          .prepare("UPDATE user_sessions SET token = ? WHERE id = ?")
+          .bind(tokenHash, joinedSession.session_id)
+          .run()
+      );
+    }
+
     // Throttle last_used_at updates to once per 5 minutes via ctx.waitUntil()
     const lastUsedMs = parseSqliteTimestampMs(joinedSession.session_last_used_at);
     if (!lastUsedMs || nowMs - lastUsedMs >= LAST_USED_UPDATE_INTERVAL_MS) {
@@ -1599,46 +2162,16 @@ async function authenticateRequest(request, env, db, ctx = null, requiredScope =
     joinedSession.authType = "session";
     joinedSession.scopes = ["*"];
     joinedSession.currentSessionToken = token;
+    joinedSession.currentSessionTokenHash = tokenHash;
     joinedSession.currentSessionId = joinedSession.session_id;
     return { user: joinedSession, errorResponse: null };
   }
 
-  // 3. Fallback: check legacy `users.session_token` column
-  const legacyUser = await db
-    .prepare("SELECT * FROM users WHERE session_token = ?")
-    .bind(token)
-    .first();
-
-  if (legacyUser) {
-    const accountStatus = legacyUser.status || "approved";
-    if (accountStatus !== "approved") {
-      return {
-        user: null,
-        errorResponse: jsonResponse(
-          {
-            error:
-              accountStatus === "pending"
-                ? "Your account is awaiting admin approval"
-                : "Your account is not approved",
-            status: accountStatus,
-            pending_approval: accountStatus === "pending",
-          },
-          { status: 403 },
-          db
-        ),
-      };
-    }
-    legacyUser.isAdmin = isUserAdmin(legacyUser);
-    legacyUser.role = legacyUser.isAdmin ? "admin" : legacyUser.role || "user";
-    legacyUser.status = accountStatus;
-    legacyUser.authType = "session";
-    legacyUser.scopes = ["*"];
-    legacyUser.currentSessionToken = token;
-    return { user: legacyUser, errorResponse: null };
-  }
-
-  // 4. Fallback: allow static env.API_SECRET for CLI / administrative tasks if configured
-  if (env.API_SECRET && token === env.API_SECRET) {
+  // 3. Fallback: allow static env.API_SECRET for CLI / administrative tasks if configured (constant-time check)
+  if (
+    env.API_SECRET &&
+    (await timingSafeStringEqual(token, String(env.API_SECRET)))
+  ) {
     return {
       user: {
         username: null,
@@ -1905,7 +2438,11 @@ function setFlightRouteCacheEntry(key, routePayload) {
  *    and automatically upserts any missing origin/destination airport into the D1 `airports` reference table in a single batch.
  * 3. Falls back to previously logged flights with the same `flight_number` in D1 `airport_visits`.
  */
-async function resolveFlightRoute(db, rawFlightNumber) {
+async function resolveFlightRoute(
+  db,
+  rawFlightNumber,
+  { allowDbUpsert = false } = {}
+) {
   const cleaned = String(rawFlightNumber || "")
     .trim()
     .toUpperCase()
@@ -1980,39 +2517,41 @@ async function resolveFlightRoute(db, rawFlightNumber) {
 
       if (!origIata && !destIata) continue;
 
-      // Auto-upsert origin and destination airports into `airports` in a single D1 batch round-trip
-      const upsertStmts = [];
-      for (const ap of [orig, dest]) {
-        if (
-          ap &&
-          ap.iata_code &&
-          ap.name &&
-          isValidCoordinatePair(ap.latitude, ap.longitude)
-        ) {
-          upsertStmts.push(
-            db
-              .prepare(
-                `INSERT INTO airports (iata_code, name, city, country, latitude, longitude)
-                 VALUES (?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(iata_code) DO NOTHING`
-              )
-              .bind(
-                String(ap.iata_code).trim().toUpperCase(),
-                String(ap.name).slice(0, MAX_NAME_LENGTH),
-                ap.municipality ? String(ap.municipality).slice(0, MAX_NAME_LENGTH) : null,
-                ap.country_name ? String(ap.country_name).slice(0, MAX_NAME_LENGTH) : null,
-                Number(ap.latitude),
-                Number(ap.longitude)
-              )
-          );
+      // Only auto-upsert origin and destination airports into `airports` on authenticated write flows
+      if (allowDbUpsert) {
+        const upsertStmts = [];
+        for (const ap of [orig, dest]) {
+          if (
+            ap &&
+            ap.iata_code &&
+            ap.name &&
+            isValidCoordinatePair(ap.latitude, ap.longitude)
+          ) {
+            upsertStmts.push(
+              db
+                .prepare(
+                  `INSERT INTO airports (iata_code, name, city, country, latitude, longitude)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(iata_code) DO NOTHING`
+                )
+                .bind(
+                  String(ap.iata_code).trim().toUpperCase(),
+                  String(ap.name).slice(0, MAX_NAME_LENGTH),
+                  ap.municipality ? String(ap.municipality).slice(0, MAX_NAME_LENGTH) : null,
+                  ap.country_name ? String(ap.country_name).slice(0, MAX_NAME_LENGTH) : null,
+                  Number(ap.latitude),
+                  Number(ap.longitude)
+                )
+            );
+          }
         }
-      }
-      if (upsertStmts.length > 0) {
-        try {
-          await db.batch(upsertStmts);
-          airportsCacheEpoch += 1;
-        } catch {
-          // Non-fatal if airports table is read-only or unavailable
+        if (upsertStmts.length > 0) {
+          try {
+            await db.batch(upsertStmts);
+            airportsCacheEpoch += 1;
+          } catch {
+            // Non-fatal if airports table is read-only or unavailable
+          }
         }
       }
 
@@ -2100,6 +2639,19 @@ async function verifyRecaptchaToken(
     !apiKey && env.RECAPTCHA_SECRET_KEY ? env.RECAPTCHA_SECRET_KEY : null;
 
   if (!apiKey && !legacySecret) {
+    if (
+      env &&
+      String(env.REQUIRE_RECAPTCHA || "").trim().toLowerCase() === "true"
+    ) {
+      return {
+        ok: false,
+        errorResponse: jsonResponse(
+          { error: "reCAPTCHA verification is required but not configured on this server" },
+          { status: 503 },
+          db
+        ),
+      };
+    }
     return { ok: true, skipped: true };
   }
 
@@ -2176,7 +2728,6 @@ async function verifyRecaptchaToken(
           {
             error:
               "reCAPTCHA Enterprise verification failed. Automated request blocked.",
-            invalid_reason: tokenProps?.invalidReason || null,
           },
           { status: 403 },
           db
@@ -2270,6 +2821,7 @@ export default {
         headers: {
           ...RESTRICTED_BASE_HEADERS,
           "Access-Control-Allow-Origin": originHeader,
+          "Access-Control-Allow-Credentials": "true",
           Vary: "Origin",
         },
       });
@@ -2298,9 +2850,28 @@ export default {
 async function handleRequest(request, env, ctx, url) {
     const cache = caches.default;
 
-    // Use D1 Sessions API for Global Read Replication support (with fallback)
-    const bookmark = request.headers.get("x-d1-bookmark") ?? "first-unconstrained";
-    const db = typeof env.DB.withSession === "function" ? env.DB.withSession(bookmark) : env.DB;
+    // Validate x-d1-bookmark header before passing to D1 Sessions API
+    const rawBookmark = request.headers.get("x-d1-bookmark");
+    if (
+      rawBookmark != null &&
+      rawBookmark !== "" &&
+      !isValidD1Bookmark(rawBookmark)
+    ) {
+      return jsonResponse(
+        { error: "Invalid x-d1-bookmark header format" },
+        { status: 400 }
+      );
+    }
+    const bookmark =
+      rawBookmark && rawBookmark.trim() ? rawBookmark.trim() : "first-unconstrained";
+    let db = env.DB;
+    if (typeof env.DB.withSession === "function") {
+      try {
+        db = env.DB.withSession(bookmark);
+      } catch {
+        db = env.DB.withSession("first-unconstrained");
+      }
+    }
     const respond = (data, init = {}) => jsonResponse(data, init, db);
 
     const cacheHeaders = (extraHeaders = {}) => ({
@@ -2320,9 +2891,17 @@ async function handleRequest(request, env, ctx, url) {
     }
 
     // =========================================================================
-    // POST /api/recaptcha/assess - Verify a reCAPTCHA Enterprise token & request score
+    // POST /api/recaptcha/assess - Verify a reCAPTCHA Enterprise token (Trusted Origin Only)
     // =========================================================================
     if (request.method === "POST" && url.pathname === "/api/recaptcha/assess") {
+      const originHeader = request.headers.get("Origin");
+      if (!originHeader || !isAllowedBrowserOrigin(originHeader, url, env)) {
+        return respond(
+          { error: "Forbidden: Trusted browser Origin is required" },
+          { status: 403 }
+        );
+      }
+
       const rateLimitErr = await enforceRateLimit(
         request,
         env.AUTH_RATE_LIMITER,
@@ -2349,7 +2928,6 @@ async function handleRequest(request, env, ctx, url) {
         }
         return respond({
           success: true,
-          score: result.score ?? null,
           action: result.action || action,
         });
       } catch (err) {
@@ -2407,6 +2985,7 @@ async function handleRequest(request, env, ctx, url) {
           .first();
 
         if (!user) {
+          await performDummyPasswordHash(password);
           return respond(
             { error: "Invalid username or password" },
             { status: 401 }
@@ -2434,7 +3013,6 @@ async function handleRequest(request, env, ctx, url) {
           return respond(
             {
               error: "Invalid username or password",
-              remaining_attempts: failInfo ? failInfo.remaining_attempts : undefined,
             },
             { status: 401 }
           );
@@ -2463,7 +3041,7 @@ async function handleRequest(request, env, ctx, url) {
           );
         }
 
-        // If user has enrolled Microsoft/Yubico Authenticator TOTP, verify the 6-digit code
+        // If user has enrolled Microsoft/Yubico Authenticator TOTP, verify the 6-digit code with replay protection
         if (user.totp_secret) {
           if (!totp_code) {
             return respond(
@@ -2471,8 +3049,12 @@ async function handleRequest(request, env, ctx, url) {
               { status: 401 }
             );
           }
-          const isValidTotp = await verifyTotp(user.totp_secret, totp_code);
-          if (!isValidTotp) {
+          const totpCheck = await verifyTotpWithStep(
+            user.totp_secret,
+            totp_code,
+            user.last_totp_step
+          );
+          if (!totpCheck.valid) {
             const failInfo = await recordFailedLoginAttempt(db, user);
             if (failInfo && failInfo.locked) {
               return respond(
@@ -2487,27 +3069,36 @@ async function handleRequest(request, env, ctx, url) {
             }
             return respond(
               {
-                error: "Invalid 6-digit Authenticator code",
-                remaining_attempts: failInfo ? failInfo.remaining_attempts : undefined,
+                error: totpCheck.replayed
+                  ? "This 6-digit Authenticator code has already been used. Wait for the next code."
+                  : "Invalid 6-digit Authenticator code",
               },
               { status: 401 }
             );
           }
+          await db
+            .prepare("UPDATE users SET last_totp_step = ? WHERE username = ?")
+            .bind(totpCheck.matchedStep, user.username)
+            .run();
         }
 
         await clearFailedLoginAttempts(db, user.username);
         const session = await createUserSession(db, request, user.username);
+        const sessionCookie = buildSessionCookieHeader(request, session.token);
 
         const adminFlag = isUserAdmin(user);
-        return respond({
-          success: true,
-          token: session.token,
-          expires_at: session.expires_at,
-          username: user.username,
-          role: adminFlag ? "admin" : user.role || "user",
-          is_admin: adminFlag,
-          status: accountStatus,
-        });
+        return respond(
+          {
+            success: true,
+            token: session.token,
+            expires_at: session.expires_at,
+            username: user.username,
+            role: adminFlag ? "admin" : user.role || "user",
+            is_admin: adminFlag,
+            status: accountStatus,
+          },
+          sessionCookie ? { headers: { "Set-Cookie": sessionCookie } } : {}
+        );
       } catch (err) {
         return serverErrorResponse(err, "POST /api/login", db);
       }
@@ -2658,11 +3249,48 @@ async function handleRequest(request, env, ctx, url) {
           );
         }
 
-        if (redirectUri && String(redirectUri).length > 512) {
-          return respond(
-            { error: "redirect_uri exceeds maximum length" },
-            { status: 400 }
+        if (redirectUri) {
+          if (String(redirectUri).length > 512) {
+            return respond(
+              { error: "redirect_uri exceeds maximum length" },
+              { status: 400 }
+            );
+          }
+          let parsedRedirect;
+          try {
+            parsedRedirect = new URL(String(redirectUri).trim());
+          } catch {
+            return respond(
+              { error: "Invalid redirect_uri URL format" },
+              { status: 400 }
+            );
+          }
+          if (!isAllowedBrowserOrigin(parsedRedirect.origin, url, env)) {
+            return respond(
+              { error: "Forbidden: redirect_uri origin is not in allowed origins" },
+              { status: 400 }
+            );
+          }
+          redirectUri = parsedRedirect.toString();
+        }
+
+        // If called by an authenticated interactive session, record link_username for /api/oauth/link binding
+        let linkUsername = null;
+        if (
+          request.headers.get("Authorization") ||
+          readCookieValue(request.headers.get("Cookie"), SESSION_COOKIE_NAME)
+        ) {
+          const authCheck = await authenticateRequest(
+            request,
+            env,
+            db,
+            ctx,
+            null,
+            { requireInteractiveSession: true }
           );
+          if (authCheck.user && authCheck.user.username) {
+            linkUsername = authCheck.user.username;
+          }
         }
 
         const nowMs = Date.now();
@@ -2673,30 +3301,39 @@ async function handleRequest(request, env, ctx, url) {
           .run();
 
         const state = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(24)));
+        const nonce = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(24)));
         await db
           .prepare(
-            "INSERT INTO oauth_states (state, provider, redirect_uri, created_at) VALUES (?, ?, ?, ?)"
+            "INSERT INTO oauth_states (state, provider, redirect_uri, link_username, nonce, created_at) VALUES (?, ?, ?, ?, ?, ?)"
           )
-          .bind(state, provider, redirectUri || null, nowMs)
+          .bind(
+            state,
+            provider,
+            redirectUri || null,
+            linkUsername,
+            nonce,
+            nowMs
+          )
           .run();
 
         return respond({
           state,
+          nonce,
           providers: {
             github: {
-              enabled: true,
+              enabled: Boolean(env.GITHUB_CLIENT_ID),
               client_id: env.GITHUB_CLIENT_ID || null,
             },
             google: {
-              enabled: true,
+              enabled: Boolean(env.GOOGLE_CLIENT_ID),
               client_id: env.GOOGLE_CLIENT_ID || null,
             },
             microsoft: {
-              enabled: true,
+              enabled: Boolean(env.MICROSOFT_CLIENT_ID),
               client_id: env.MICROSOFT_CLIENT_ID || null,
             },
             apple: {
-              enabled: true,
+              enabled: Boolean(env.APPLE_CLIENT_ID),
               client_id: env.APPLE_CLIENT_ID || null,
             },
           },
@@ -2780,25 +3417,52 @@ async function handleRequest(request, env, ctx, url) {
           );
         }
 
+        // Validate redirect_uri matches issued state (if pinned) and belongs to an allowlisted origin
+        let validatedRedirectUri = null;
+        if (body.redirect_uri) {
+          let parsedRedirect;
+          try {
+            parsedRedirect = new URL(String(body.redirect_uri).trim());
+          } catch {
+            return respond({ error: "Invalid redirect_uri URL format" }, { status: 400 });
+          }
+          if (!isAllowedBrowserOrigin(parsedRedirect.origin, url, env)) {
+            return respond(
+              { error: "Forbidden: redirect_uri origin is not in allowed origins" },
+              { status: 400 }
+            );
+          }
+          validatedRedirectUri = parsedRedirect.toString();
+        }
+        if (
+          stateRow.redirect_uri &&
+          validatedRedirectUri !== stateRow.redirect_uri
+        ) {
+          return respond(
+            { error: "OAuth redirect_uri does not match issued state parameter" },
+            { status: 400 }
+          );
+        }
+
         // Identity claims MUST come strictly from server-side OAuth code exchange or verified OIDC JWT
         let verifiedIdentity = null;
         if (body.code) {
           if (provider === "github") {
             verifiedIdentity = await exchangeGitHubCode(
               body.code,
-              body.redirect_uri,
+              validatedRedirectUri,
               env
             );
           } else if (provider === "google") {
             verifiedIdentity = await exchangeGoogleCode(
               body.code,
-              body.redirect_uri,
+              validatedRedirectUri,
               env
             );
           } else if (provider === "microsoft") {
             verifiedIdentity = await exchangeMicrosoftCode(
               body.code,
-              body.redirect_uri,
+              validatedRedirectUri,
               env
             );
           } else {
@@ -2811,7 +3475,8 @@ async function handleRequest(request, env, ctx, url) {
           verifiedIdentity = await verifyAndDecodeIdToken(
             body.id_token,
             provider,
-            env
+            env,
+            stateRow.nonce || null
           );
         } else {
           return respond(
@@ -2850,9 +3515,6 @@ async function handleRequest(request, env, ctx, url) {
             return respond({ error: "Linked user account no longer exists" }, { status: 404 });
           }
 
-          const lockoutResponse = checkAccountLockout(user, db);
-          if (lockoutResponse) return lockoutResponse;
-
           const accountStatus = user.status || "approved";
           if (accountStatus === "pending") {
             return respond(
@@ -2878,16 +3540,23 @@ async function handleRequest(request, env, ctx, url) {
             );
           }
 
-          // Enforce Authenticator TOTP whenever enabled on the user's account
+          // Enforce Authenticator TOTP whenever enabled on the user's account (only check lockout when TOTP is required)
           if (user.totp_secret) {
+            const lockoutResponse = checkAccountLockout(user, db);
+            if (lockoutResponse) return lockoutResponse;
+
             if (!body.totp_code) {
               return respond(
                 { error: "6-digit Authenticator code required", requires_totp: true },
                 { status: 401 }
               );
             }
-            const isValidTotp = await verifyTotp(user.totp_secret, body.totp_code);
-            if (!isValidTotp) {
+            const totpCheck = await verifyTotpWithStep(
+              user.totp_secret,
+              body.totp_code,
+              user.last_totp_step
+            );
+            if (!totpCheck.valid) {
               const failInfo = await recordFailedLoginAttempt(db, user);
               if (failInfo && failInfo.locked) {
                 return respond(
@@ -2902,28 +3571,37 @@ async function handleRequest(request, env, ctx, url) {
               }
               return respond(
                 {
-                  error: "Invalid 6-digit Authenticator code",
-                  remaining_attempts: failInfo ? failInfo.remaining_attempts : undefined,
+                  error: totpCheck.replayed
+                    ? "This 6-digit Authenticator code has already been used. Wait for the next code."
+                    : "Invalid 6-digit Authenticator code",
                 },
                 { status: 401 }
               );
             }
+            await db
+              .prepare("UPDATE users SET last_totp_step = ? WHERE username = ?")
+              .bind(totpCheck.matchedStep, user.username)
+              .run();
           }
 
           await clearFailedLoginAttempts(db, user.username);
           const session = await createUserSession(db, request, user.username);
+          const sessionCookie = buildSessionCookieHeader(request, session.token);
 
           const adminFlag = isUserAdmin(user);
-          return respond({
-            success: true,
-            token: session.token,
-            expires_at: session.expires_at,
-            username: user.username,
-            provider,
-            role: adminFlag ? "admin" : user.role || "user",
-            is_admin: adminFlag,
-            status: accountStatus,
-          });
+          return respond(
+            {
+              success: true,
+              token: session.token,
+              expires_at: session.expires_at,
+              username: user.username,
+              provider,
+              role: adminFlag ? "admin" : user.role || "user",
+              is_admin: adminFlag,
+              status: accountStatus,
+            },
+            sessionCookie ? { headers: { "Set-Cookie": sessionCookie } } : {}
+          );
         }
 
         // 2. New OAuth user: create a 'pending' user in `users` awaiting admin approval
@@ -2975,7 +3653,8 @@ async function handleRequest(request, env, ctx, url) {
         env,
         db,
         ctx,
-        "account:write"
+        "account:write",
+        { requireInteractiveSession: true }
       );
       if (errorResponse) return errorResponse;
       if (!user.username) {
@@ -3085,24 +3764,60 @@ async function handleRequest(request, env, ctx, url) {
           );
         }
 
+        if (
+          stateRow.link_username &&
+          stateRow.link_username !== user.username
+        ) {
+          return respond(
+            { error: "Forbidden: OAuth state was issued to a different user session" },
+            { status: 403 }
+          );
+        }
+
+        let validatedRedirectUri = null;
+        if (body.redirect_uri) {
+          let parsedRedirect;
+          try {
+            parsedRedirect = new URL(String(body.redirect_uri).trim());
+          } catch {
+            return respond({ error: "Invalid redirect_uri URL format" }, { status: 400 });
+          }
+          if (!isAllowedBrowserOrigin(parsedRedirect.origin, url, env)) {
+            return respond(
+              { error: "Forbidden: redirect_uri origin is not in allowed origins" },
+              { status: 400 }
+            );
+          }
+          validatedRedirectUri = parsedRedirect.toString();
+        }
+        if (
+          stateRow.redirect_uri &&
+          validatedRedirectUri !== stateRow.redirect_uri
+        ) {
+          return respond(
+            { error: "OAuth redirect_uri does not match issued state parameter" },
+            { status: 400 }
+          );
+        }
+
         let verifiedIdentity = null;
         if (body.code) {
           if (provider === "github") {
             verifiedIdentity = await exchangeGitHubCode(
               body.code,
-              body.redirect_uri,
+              validatedRedirectUri,
               env
             );
           } else if (provider === "google") {
             verifiedIdentity = await exchangeGoogleCode(
               body.code,
-              body.redirect_uri,
+              validatedRedirectUri,
               env
             );
           } else if (provider === "microsoft") {
             verifiedIdentity = await exchangeMicrosoftCode(
               body.code,
-              body.redirect_uri,
+              validatedRedirectUri,
               env
             );
           } else {
@@ -3115,7 +3830,8 @@ async function handleRequest(request, env, ctx, url) {
           verifiedIdentity = await verifyAndDecodeIdToken(
             body.id_token,
             provider,
-            env
+            env,
+            stateRow.nonce || null
           );
         } else {
           return respond(
@@ -3306,21 +4022,20 @@ async function handleRequest(request, env, ctx, url) {
             );
           }
 
-          // Clear session_token and user_sessions if account is rejected or moved back to pending
-          const nextSessionToken =
-            nextStatus === "approved" ? existingUser.session_token : null;
-
           const updateBatch = [
             db
               .prepare(
-                "UPDATE users SET status = ?, role = ?, session_token = ?, failed_login_attempts = 0, locked_until = NULL WHERE username = ?"
+                "UPDATE users SET status = ?, role = ?, session_token = NULL, failed_login_attempts = 0, locked_until = NULL WHERE username = ?"
               )
-              .bind(nextStatus, nextRole, nextSessionToken, targetUsername),
+              .bind(nextStatus, nextRole, targetUsername),
           ];
           if (nextStatus !== "approved") {
             updateBatch.push(
               db
                 .prepare("DELETE FROM user_sessions WHERE username = ?")
+                .bind(targetUsername),
+              db
+                .prepare("DELETE FROM webauthn_challenges WHERE username = ?")
                 .bind(targetUsername)
             );
           }
@@ -3384,6 +4099,7 @@ async function handleRequest(request, env, ctx, url) {
           }
 
           const batchResults = await db.batch([
+            db.prepare("DELETE FROM webauthn_challenges WHERE username = ?").bind(targetUsername),
             db.prepare("DELETE FROM user_sessions WHERE username = ?").bind(targetUsername),
             db.prepare("DELETE FROM user_api_keys WHERE username = ?").bind(targetUsername),
             db.prepare("DELETE FROM user_oauth_accounts WHERE username = ?").bind(targetUsername),
@@ -3421,7 +4137,8 @@ async function handleRequest(request, env, ctx, url) {
         env,
         db,
         ctx,
-        "account:write"
+        "account:write",
+        { requireInteractiveSession: true }
       );
       if (errorResponse) return errorResponse;
       if (!user.username) {
@@ -3482,7 +4199,8 @@ async function handleRequest(request, env, ctx, url) {
         env,
         db,
         ctx,
-        "account:write"
+        "account:write",
+        { requireInteractiveSession: true }
       );
       if (errorResponse) return errorResponse;
       if (!user.username) {
@@ -3539,20 +4257,35 @@ async function handleRequest(request, env, ctx, url) {
         }
 
         const newPasswordHash = await hashPassword(newPassword);
-        await db
-          .prepare("UPDATE users SET password = ? WHERE username = ?")
-          .bind(newPasswordHash, user.username)
-          .run();
+        const pwUpdateBatch = [
+          db
+            .prepare(
+              "UPDATE users SET password = ?, session_token = NULL WHERE username = ?"
+            )
+            .bind(newPasswordHash, user.username),
+        ];
 
         // Optionally revoke all other sessions if revoke_other_sessions is requested
-        if (body.revoke_other_sessions && user.currentSessionToken) {
-          await db
-            .prepare(
-              "DELETE FROM user_sessions WHERE username = ? AND token != ?"
-            )
-            .bind(user.username, user.currentSessionToken)
-            .run();
+        if (body.revoke_other_sessions) {
+          if (user.currentSessionId) {
+            pwUpdateBatch.push(
+              db
+                .prepare(
+                  "DELETE FROM user_sessions WHERE username = ? AND id != ?"
+                )
+                .bind(user.username, user.currentSessionId)
+            );
+          } else if (user.currentSessionTokenHash) {
+            pwUpdateBatch.push(
+              db
+                .prepare(
+                  "DELETE FROM user_sessions WHERE username = ? AND token != ?"
+                )
+                .bind(user.username, user.currentSessionTokenHash)
+            );
+          }
         }
+        await db.batch(pwUpdateBatch);
 
         return respond({
           success: true,
@@ -3577,7 +4310,8 @@ async function handleRequest(request, env, ctx, url) {
         env,
         db,
         ctx,
-        requiredScope
+        requiredScope,
+        { requireInteractiveSession: request.method === "DELETE" }
       );
       if (errorResponse) return errorResponse;
       if (!user.username) {
@@ -3608,7 +4342,10 @@ async function handleRequest(request, env, ctx, url) {
             last_used_at: s.last_used_at,
             expires_at: s.expires_at,
             is_current: Boolean(
-              user.currentSessionToken && s.token === user.currentSessionToken
+              (user.currentSessionId && s.id === user.currentSessionId) ||
+                (user.currentSessionTokenHash &&
+                  s.token === user.currentSessionTokenHash) ||
+                (user.currentSessionToken && s.token === user.currentSessionToken)
             ),
           }));
 
@@ -3635,19 +4372,35 @@ async function handleRequest(request, env, ctx, url) {
           const sessionId = pathId || url.searchParams.get("id") || body.id;
 
           if (allOthers) {
-            if (user.currentSessionToken) {
-              await db
-                .prepare(
-                  "DELETE FROM user_sessions WHERE username = ? AND token != ?"
-                )
-                .bind(user.username, user.currentSessionToken)
-                .run();
+            const stmts = [
+              db
+                .prepare("UPDATE users SET session_token = NULL WHERE username = ?")
+                .bind(user.username),
+            ];
+            if (user.currentSessionId) {
+              stmts.push(
+                db
+                  .prepare(
+                    "DELETE FROM user_sessions WHERE username = ? AND id != ?"
+                  )
+                  .bind(user.username, user.currentSessionId)
+              );
+            } else if (user.currentSessionTokenHash) {
+              stmts.push(
+                db
+                  .prepare(
+                    "DELETE FROM user_sessions WHERE username = ? AND token != ?"
+                  )
+                  .bind(user.username, user.currentSessionTokenHash)
+              );
             } else {
-              await db
-                .prepare("DELETE FROM user_sessions WHERE username = ?")
-                .bind(user.username)
-                .run();
+              stmts.push(
+                db
+                  .prepare("DELETE FROM user_sessions WHERE username = ?")
+                  .bind(user.username)
+              );
             }
+            await db.batch(stmts);
             return respond({
               success: true,
               revoked: "all_others",
@@ -3662,10 +4415,14 @@ async function handleRequest(request, env, ctx, url) {
             );
           }
 
-          await db
-            .prepare("DELETE FROM user_sessions WHERE username = ? AND id = ?")
-            .bind(user.username, numericId)
-            .run();
+          await db.batch([
+            db
+              .prepare("DELETE FROM user_sessions WHERE username = ? AND id = ?")
+              .bind(user.username, numericId),
+            db
+              .prepare("UPDATE users SET session_token = NULL WHERE username = ?")
+              .bind(user.username),
+          ]);
 
           return respond({
             success: true,
@@ -3692,7 +4449,8 @@ async function handleRequest(request, env, ctx, url) {
         env,
         db,
         ctx,
-        requiredScope
+        requiredScope,
+        { requireInteractiveSession: request.method !== "GET" }
       );
       if (errorResponse) return errorResponse;
       if (!user.username) {
@@ -3768,6 +4526,45 @@ async function handleRequest(request, env, ctx, url) {
               );
             }
             requestedScopes = normalized;
+          }
+
+          // Step-up re-authentication required before minting elevated 'account:write' or 'admin' API keys
+          const isElevatedKey =
+            requestedScopes.includes("admin") ||
+            requestedScopes.includes("account:write");
+          if (isElevatedKey && (user.password || user.totp_secret)) {
+            let stepUpVerified = false;
+            if (user.totp_secret && body.totp_code) {
+              const totpCheck = await verifyTotpWithStep(
+                user.totp_secret,
+                body.totp_code,
+                user.last_totp_step
+              );
+              if (totpCheck.valid) {
+                stepUpVerified = true;
+                await db
+                  .prepare("UPDATE users SET last_totp_step = ? WHERE username = ?")
+                  .bind(totpCheck.matchedStep, user.username)
+                  .run();
+              }
+            }
+            if (!stepUpVerified && user.password && body.current_password) {
+              stepUpVerified = await verifyUserPassword(
+                db,
+                user,
+                body.current_password
+              );
+            }
+            if (!stepUpVerified) {
+              return respond(
+                {
+                  error:
+                    "Step-up verification (current_password or totp_code) is required to create API keys with 'account:write' or 'admin' scope",
+                  requires_step_up: true,
+                },
+                { status: 401 }
+              );
+            }
           }
 
           const expiresInDays =
@@ -3855,23 +4652,36 @@ async function handleRequest(request, env, ctx, url) {
     }
 
     // =========================================================================
-    // POST /api/logout - Clear active session token
+    // POST /api/logout - Clear active session token & HttpOnly session cookie
     // =========================================================================
     if (request.method === "POST" && url.pathname === "/api/logout") {
       try {
+        let token = null;
         const authHeader = request.headers.get("Authorization");
         if (authHeader && authHeader.startsWith("Bearer ")) {
-          const token = authHeader.slice("Bearer ".length).trim();
-          if (token && !token.startsWith("atk_")) {
-            await db.batch([
-              db.prepare("DELETE FROM user_sessions WHERE token = ?").bind(token),
-              db
-                .prepare("UPDATE users SET session_token = NULL WHERE session_token = ?")
-                .bind(token),
-            ]);
-          }
+          token = authHeader.slice("Bearer ".length).trim();
+        } else {
+          token = readCookieValue(
+            request.headers.get("Cookie"),
+            SESSION_COOKIE_NAME
+          );
         }
-        return respond({ success: true });
+        if (token && !token.startsWith("atk_")) {
+          const tokenHash = await sha256Hex(token);
+          await db.batch([
+            db
+              .prepare("DELETE FROM user_sessions WHERE token = ? OR token = ?")
+              .bind(tokenHash, token),
+            db
+              .prepare("UPDATE users SET session_token = NULL WHERE session_token = ?")
+              .bind(token),
+          ]);
+        }
+        const clearCookie = buildSessionCookieHeader(request, null);
+        return respond(
+          { success: true },
+          clearCookie ? { headers: { "Set-Cookie": clearCookie } } : {}
+        );
       } catch (err) {
         return serverErrorResponse(err, "POST /api/logout", db);
       }
@@ -3931,7 +4741,8 @@ async function handleRequest(request, env, ctx, url) {
         env,
         db,
         ctx,
-        "account:write"
+        "account:write",
+        { requireInteractiveSession: true }
       );
       if (errorResponse) return errorResponse;
       if (!user.username) {
@@ -3967,12 +4778,21 @@ async function handleRequest(request, env, ctx, url) {
     // POST /api/2fa/totp/verify - Verify 6-digit code & activate TOTP 2FA (Protected)
     // =========================================================================
     if (request.method === "POST" && url.pathname === "/api/2fa/totp/verify") {
+      const rateLimitErr = await enforceRateLimit(
+        request,
+        env.AUTH_RATE_LIMITER,
+        "totp-verify",
+        db
+      );
+      if (rateLimitErr) return rateLimitErr;
+
       const { user, errorResponse } = await authenticateRequest(
         request,
         env,
         db,
         ctx,
-        "account:write"
+        "account:write",
+        { requireInteractiveSession: true }
       );
       if (errorResponse) return errorResponse;
       if (!user.username) {
@@ -3981,6 +4801,9 @@ async function handleRequest(request, env, ctx, url) {
           { status: 400 }
         );
       }
+
+      const lockoutResponse = checkAccountLockout(user, db);
+      if (lockoutResponse) return lockoutResponse;
 
       const { data: body, errorResponse: jsonErr } = await parseJsonBody(request, db);
       if (jsonErr) return jsonErr;
@@ -3996,13 +4819,12 @@ async function handleRequest(request, env, ctx, url) {
 
         const record = await db
           .prepare(
-            "SELECT totp_pending_secret, totp_secret FROM users WHERE username = ?"
+            "SELECT totp_pending_secret FROM users WHERE username = ?"
           )
           .bind(user.username)
           .first();
 
-        const candidateSecret =
-          (record && record.totp_pending_secret) || (record && record.totp_secret);
+        const candidateSecret = record && record.totp_pending_secret;
         if (!candidateSecret) {
           return respond(
             { error: "No pending Authenticator setup found. Click Setup first." },
@@ -4010,8 +4832,9 @@ async function handleRequest(request, env, ctx, url) {
           );
         }
 
-        const isValid = await verifyTotp(candidateSecret, code);
-        if (!isValid) {
+        const totpCheck = await verifyTotpWithStep(candidateSecret, code);
+        if (!totpCheck.valid) {
+          await recordFailedLoginAttempt(db, user);
           return respond(
             { error: "Invalid 6-digit code. Check your Authenticator app and try again." },
             { status: 400 }
@@ -4020,7 +4843,7 @@ async function handleRequest(request, env, ctx, url) {
 
         await db
           .prepare(
-            "UPDATE users SET totp_secret = ?, totp_pending_secret = NULL WHERE username = ?"
+            "UPDATE users SET totp_secret = ?, totp_pending_secret = NULL, last_totp_step = NULL WHERE username = ?"
           )
           .bind(candidateSecret, user.username)
           .run();
@@ -4050,7 +4873,8 @@ async function handleRequest(request, env, ctx, url) {
         env,
         db,
         ctx,
-        "account:write"
+        "account:write",
+        { requireInteractiveSession: true }
       );
       if (errorResponse) return errorResponse;
       if (!user.username) {
@@ -4068,6 +4892,42 @@ async function handleRequest(request, env, ctx, url) {
       if (jsonErr) return jsonErr;
 
       try {
+        // Optional or env-enforced step-up re-authentication when disabling 2FA
+        const requireStepUp =
+          Boolean(env) &&
+          String(env.REQUIRE_STEP_UP_AUTH || "").trim().toLowerCase() === "true";
+        if (
+          requireStepUp ||
+          (bodyData && (bodyData.current_password || bodyData.totp_code))
+        ) {
+          let verified = false;
+          if (user.totp_secret && bodyData?.totp_code) {
+            const check = await verifyTotpWithStep(
+              user.totp_secret,
+              bodyData.totp_code,
+              user.last_totp_step
+            );
+            verified = check.valid;
+          }
+          if (!verified && user.password && bodyData?.current_password) {
+            verified = await verifyUserPassword(
+              db,
+              user,
+              bodyData.current_password
+            );
+          }
+          if (!verified) {
+            return respond(
+              {
+                error:
+                  "Step-up verification failed: provide a valid current_password or totp_code to disable 2FA",
+                requires_step_up: true,
+              },
+              { status: 401 }
+            );
+          }
+        }
+
         let targetType = "all";
 
         if (url.pathname === "/api/2fa/totp" || url.pathname === "/api/2fa/totp/disable") {
@@ -4088,7 +4948,7 @@ async function handleRequest(request, env, ctx, url) {
         if (targetType === "totp") {
           await db
             .prepare(
-              "UPDATE users SET totp_secret = NULL, totp_pending_secret = NULL WHERE username = ?"
+              "UPDATE users SET totp_secret = NULL, totp_pending_secret = NULL, last_totp_step = NULL WHERE username = ?"
             )
             .bind(user.username)
             .run();
@@ -4107,6 +4967,7 @@ async function handleRequest(request, env, ctx, url) {
           } else {
             await db.batch([
               db.prepare("DELETE FROM user_passkeys WHERE username = ?").bind(user.username),
+              db.prepare("DELETE FROM webauthn_challenges WHERE username = ?").bind(user.username),
               db
                 .prepare("UPDATE users SET webauthn_challenge = NULL WHERE username = ?")
                 .bind(user.username),
@@ -4115,9 +4976,10 @@ async function handleRequest(request, env, ctx, url) {
         } else {
           await db.batch([
             db.prepare("DELETE FROM user_passkeys WHERE username = ?").bind(user.username),
+            db.prepare("DELETE FROM webauthn_challenges WHERE username = ?").bind(user.username),
             db
               .prepare(
-                "UPDATE users SET totp_secret = NULL, totp_pending_secret = NULL, webauthn_challenge = NULL WHERE username = ?"
+                "UPDATE users SET totp_secret = NULL, totp_pending_secret = NULL, last_totp_step = NULL, webauthn_challenge = NULL WHERE username = ?"
               )
               .bind(user.username),
           ]);
@@ -4141,7 +5003,8 @@ async function handleRequest(request, env, ctx, url) {
         env,
         db,
         ctx,
-        "account:write"
+        "account:write",
+        { requireInteractiveSession: true }
       );
       if (errorResponse) return errorResponse;
       if (!user.username) {
@@ -4152,17 +5015,31 @@ async function handleRequest(request, env, ctx, url) {
       }
 
       try {
-        const challenge = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
-        await db
-          .prepare("UPDATE users SET webauthn_challenge = ? WHERE username = ?")
-          .bind(challenge, user.username)
-          .run();
-
         const existingKeys = await getUserPasskeys(db, user.username);
+        if (existingKeys.length >= MAX_PASSKEYS_PER_USER) {
+          return respond(
+            {
+              error: `Maximum of ${MAX_PASSKEYS_PER_USER} security keys reached for this account`,
+            },
+            { status: 400 }
+          );
+        }
+
+        const rpId = getRpId(request, url, env);
+        const challenge = await issueWebAuthnChallenge(
+          db,
+          user.username,
+          "register",
+          rpId
+        );
 
         return respond({
           challenge,
-          rpId: getRpId(request, url),
+          rpId,
+          attestation: "direct",
+          authenticatorSelection: {
+            userVerification: "preferred",
+          },
           pubKeyCredParams: [
             { alg: -7, type: "public-key" },
             { alg: -257, type: "public-key" },
@@ -4186,7 +5063,8 @@ async function handleRequest(request, env, ctx, url) {
         env,
         db,
         ctx,
-        "account:write"
+        "account:write",
+        { requireInteractiveSession: true }
       );
       if (errorResponse) return errorResponse;
       if (!user.username) {
@@ -4247,7 +5125,8 @@ async function handleRequest(request, env, ctx, url) {
         env,
         db,
         ctx,
-        "account:write"
+        "account:write",
+        { requireInteractiveSession: true }
       );
       if (errorResponse) return errorResponse;
       if (!user.username) {
@@ -4262,15 +5141,22 @@ async function handleRequest(request, env, ctx, url) {
 
       try {
         const credentialId = String(body.credential_id || "").trim();
-        const publicKey = String(body.public_key || "").trim();
+        let publicKey = String(body.public_key || "").trim();
         const clientDataJson = body.client_data_json || body.clientDataJSON || "";
+        const rawAttestationObj =
+          body.attestation_object || body.attestationObject || null;
+        const rawAuthData = body.authenticator_data || body.authenticatorData || null;
         const rawLabel = body.label ? String(body.label).trim() : "";
 
-        if (!credentialId || !publicKey || !clientDataJson) {
+        if (
+          !credentialId ||
+          !clientDataJson ||
+          (!publicKey && !rawAttestationObj && !rawAuthData)
+        ) {
           return respond(
             {
               error:
-                "Missing required fields: credential_id, public_key, and client_data_json",
+                "Missing required fields: credential_id, client_data_json, and public_key/authenticator_data",
             },
             { status: 400 }
           );
@@ -4282,25 +5168,6 @@ async function handleRequest(request, env, ctx, url) {
             { status: 400 }
           );
         }
-
-        const userRecord = await db
-          .prepare("SELECT webauthn_challenge FROM users WHERE username = ?")
-          .bind(user.username)
-          .first();
-
-        const expectedChallenge = userRecord?.webauthn_challenge;
-        if (!expectedChallenge) {
-          return respond(
-            { error: "No active WebAuthn registration challenge found. Request options first." },
-            { status: 400 }
-          );
-        }
-
-        // Always consume the one-time registration challenge
-        await db
-          .prepare("UPDATE users SET webauthn_challenge = NULL WHERE username = ?")
-          .bind(user.username)
-          .run();
 
         let clientData;
         try {
@@ -4314,34 +5181,23 @@ async function handleRequest(request, env, ctx, url) {
           return respond({ error: "Invalid WebAuthn ceremony type" }, { status: 400 });
         }
 
-        if (clientData.challenge !== expectedChallenge) {
-          return respond({ error: "WebAuthn challenge mismatch" }, { status: 401 });
-        }
-
-        const expectedRpId = getRpId(request, url);
-        if (!isValidWebAuthnOrigin(clientData.origin, expectedRpId)) {
-          return respond({ error: "WebAuthn origin mismatch" }, { status: 401 });
-        }
-
-        let initialSignCount = 0;
-        const rawAuthData = body.authenticator_data || body.authenticatorData || null;
-        if (rawAuthData) {
-          const authCheck = await verifyAuthenticatorData(
-            base64UrlToBytes(rawAuthData),
-            expectedRpId
-          );
-          if (!authCheck.ok) {
-            return respond({ error: authCheck.error }, { status: 401 });
-          }
-          initialSignCount = authCheck.signCount;
-        }
-
-        const validSpki = await validateWebAuthnPublicKey(publicKey);
-        if (!validSpki) {
+        // Consume single-use, TTL-enforced registration challenge from `webauthn_challenges`
+        const challengeRow = await consumeWebAuthnChallenge(
+          db,
+          user.username,
+          clientData.challenge,
+          "register"
+        );
+        if (!challengeRow) {
           return respond(
-            { error: "Invalid SPKI public_key (must be ES256 or RS256)" },
-            { status: 400 }
+            { error: "Invalid, expired, or mismatched WebAuthn registration challenge" },
+            { status: 401 }
           );
+        }
+
+        const expectedRpId = challengeRow.rp_id;
+        if (!isValidWebAuthnOrigin(clientData.origin, expectedRpId, url, env)) {
+          return respond({ error: "WebAuthn origin mismatch" }, { status: 401 });
         }
 
         // Prevent overwriting an already-registered credential_id
@@ -4356,7 +5212,89 @@ async function handleRequest(request, env, ctx, url) {
           );
         }
 
+        let authDataBytes = null;
+        if (rawAttestationObj) {
+          try {
+            const attMap = decodeCborItem(base64UrlToBytes(rawAttestationObj)).value;
+            if (attMap instanceof Map && attMap.get("authData") instanceof Uint8Array) {
+              authDataBytes = attMap.get("authData");
+            }
+          } catch {
+            return respond({ error: "Invalid WebAuthn attestation_object CBOR encoding" }, { status: 400 });
+          }
+        } else if (rawAuthData) {
+          try {
+            authDataBytes = base64UrlToBytes(rawAuthData);
+          } catch {
+            return respond({ error: "Invalid WebAuthn authenticator_data encoding" }, { status: 400 });
+          }
+        }
+
+        if (!authDataBytes) {
+          return respond(
+            { error: "Missing required WebAuthn authenticator_data or attestation_object" },
+            { status: 400 }
+          );
+        }
+
+        const authCheck = await verifyAuthenticatorData(authDataBytes, expectedRpId);
+        if (!authCheck.ok) {
+          return respond({ error: authCheck.error }, { status: 401 });
+        }
+        const initialSignCount = authCheck.signCount;
+
+        // When attestedCredentialData (`AT` flag 0x40) is present, enforce cryptographic binding
+        // between authenticatorData's attested credential_id/COSE key and the submitted values
+        if (authCheck.attestedCredentialId) {
+          if (authCheck.attestedCredentialId !== credentialId) {
+            return respond(
+              { error: "WebAuthn credential_id does not match attested authenticatorData" },
+              { status: 401 }
+            );
+          }
+          const attestedPublicKeyBase64Url = bytesToBase64Url(
+            authCheck.attestedSpkiBytes
+          );
+          if (publicKey) {
+            let suppliedSpkiBytes;
+            try {
+              suppliedSpkiBytes = base64UrlToBytes(publicKey);
+            } catch {
+              return respond({ error: "Invalid public_key encoding" }, { status: 400 });
+            }
+            if (
+              !(await timingSafeBytesEqual(
+                suppliedSpkiBytes,
+                authCheck.attestedSpkiBytes
+              ))
+            ) {
+              return respond(
+                { error: "WebAuthn public_key does not match attested authenticatorData COSE key" },
+                { status: 401 }
+              );
+            }
+          } else {
+            publicKey = attestedPublicKeyBase64Url;
+          }
+        }
+
+        const validSpki = await validateWebAuthnPublicKey(publicKey);
+        if (!validSpki) {
+          return respond(
+            { error: "Invalid SPKI public_key (must be ES256 or RS256)" },
+            { status: 400 }
+          );
+        }
+
         const existingKeys = await getUserPasskeys(db, user.username);
+        if (existingKeys.length >= MAX_PASSKEYS_PER_USER) {
+          return respond(
+            {
+              error: `Maximum of ${MAX_PASSKEYS_PER_USER} security keys reached for this account`,
+            },
+            { status: 400 }
+          );
+        }
         const keyLabel = rawLabel || `Security Key #${existingKeys.length + 1}`;
 
         await db
@@ -4411,9 +5349,6 @@ async function handleRequest(request, env, ctx, url) {
           );
         }
 
-        const lockoutResponse = checkAccountLockout(user, db);
-        if (lockoutResponse) return lockoutResponse;
-
         const passkeys = await getUserPasskeys(db, user.username);
         if (passkeys.length === 0) {
           return respond(
@@ -4422,24 +5357,33 @@ async function handleRequest(request, env, ctx, url) {
           );
         }
 
-        // If password was also supplied by the user, verify it matches (supporting PBKDF2 hash & legacy plaintext)
+        // Only apply password lockout when a password is being verified as a first factor
+        let passwordVerified = false;
         if (password !== undefined && password !== "") {
+          const lockoutResponse = checkAccountLockout(user, db);
+          if (lockoutResponse) return lockoutResponse;
+
           const validPw = await verifyUserPassword(db, user, password);
           if (!validPw) {
             await recordFailedLoginAttempt(db, user);
             return respond({ error: "Invalid username or password" }, { status: 401 });
           }
+          passwordVerified = true;
         }
 
-        const challenge = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
-        await db
-          .prepare("UPDATE users SET webauthn_challenge = ? WHERE username = ?")
-          .bind(challenge, user.username)
-          .run();
+        const rpId = getRpId(request, url, env);
+        const challenge = await issueWebAuthnChallenge(
+          db,
+          user.username,
+          "login",
+          rpId,
+          passwordVerified
+        );
 
         return respond({
           challenge,
-          rpId: getRpId(request, url),
+          rpId,
+          userVerification: passwordVerified ? "preferred" : "required",
           allowCredentials: passkeys.map((k) => ({
             id: k.credential_id,
             type: "public-key",
@@ -4473,6 +5417,7 @@ async function handleRequest(request, env, ctx, url) {
           authenticator_data,
           client_data_json,
           signature,
+          password,
         } = body;
 
         if (
@@ -4500,44 +5445,14 @@ async function handleRequest(request, env, ctx, url) {
           );
         }
 
-        // Check brute-force lockout BEFORE performing crypto verification
-        const lockoutResponse = checkAccountLockout(user, db);
-        if (lockoutResponse) return lockoutResponse;
-
-        const expectedChallenge = user.webauthn_challenge;
-        if (!expectedChallenge) {
-          return respond(
-            { error: "Invalid security key login state" },
-            { status: 401 }
-          );
-        }
-
-        // Consume single-use challenge immediately to prevent assertion replay
-        await db
-          .prepare("UPDATE users SET webauthn_challenge = NULL WHERE username = ?")
-          .bind(user.username)
-          .run();
-
-        const passkeys = await getUserPasskeys(db, user.username);
-        const matchedKey = passkeys.find((k) => k.credential_id === credential_id);
-        if (!matchedKey || !matchedKey.public_key) {
-          await recordFailedLoginAttempt(db, user);
-          return respond(
-            { error: "Unrecognized security key or passkey for this user" },
-            { status: 401 }
-          );
-        }
-
         let clientDataBytes;
         let clientData;
         let authDataBytes;
-        let spkiBytes;
         let sigBytes;
         try {
           clientDataBytes = base64UrlToBytes(client_data_json);
           clientData = JSON.parse(new TextDecoder().decode(clientDataBytes));
           authDataBytes = base64UrlToBytes(authenticator_data);
-          spkiBytes = base64UrlToBytes(matchedKey.public_key);
           sigBytes = base64UrlToBytes(signature);
         } catch {
           return respond({ error: "Malformed WebAuthn assertion payload" }, { status: 400 });
@@ -4547,26 +5462,65 @@ async function handleRequest(request, env, ctx, url) {
           return respond({ error: "Invalid WebAuthn assertion type" }, { status: 401 });
         }
 
-        if (clientData.challenge !== expectedChallenge) {
-          await recordFailedLoginAttempt(db, user);
-          return respond({ error: "Challenge mismatch" }, { status: 401 });
+        // Atomically consume and validate single-use, 5-minute TTL login challenge
+        const challengeRow = await consumeWebAuthnChallenge(
+          db,
+          user.username,
+          clientData.challenge,
+          "login"
+        );
+        if (!challengeRow) {
+          return respond(
+            { error: "Invalid, expired, or mismatched WebAuthn challenge" },
+            { status: 401 }
+          );
         }
 
-        const expectedRpId = getRpId(request, url);
-        if (!isValidWebAuthnOrigin(clientData.origin, expectedRpId)) {
-          await recordFailedLoginAttempt(db, user);
+        let passwordVerified = Boolean(challengeRow.password_verified);
+        if (!passwordVerified && password !== undefined && password !== "") {
+          const lockoutResponse = checkAccountLockout(user, db);
+          if (lockoutResponse) return lockoutResponse;
+
+          const validPw = await verifyUserPassword(db, user, password);
+          if (!validPw) {
+            await recordFailedLoginAttempt(db, user);
+            return respond({ error: "Invalid username or password" }, { status: 401 });
+          }
+          passwordVerified = true;
+        }
+
+        const passkeys = await getUserPasskeys(db, user.username);
+        const matchedKey = passkeys.find((k) => k.credential_id === credential_id);
+        if (!matchedKey || !matchedKey.public_key) {
+          return respond(
+            { error: "Unrecognized security key or passkey for this user" },
+            { status: 401 }
+          );
+        }
+
+        let spkiBytes;
+        try {
+          spkiBytes = base64UrlToBytes(matchedKey.public_key);
+        } catch {
+          return respond({ error: "Stored public key is malformed" }, { status: 500 });
+        }
+
+        const expectedRpId = challengeRow.rp_id;
+        if (!isValidWebAuthnOrigin(clientData.origin, expectedRpId, url, env)) {
           return respond({ error: "WebAuthn origin mismatch" }, { status: 401 });
         }
 
-        const authCheck = await verifyAuthenticatorData(authDataBytes, expectedRpId);
+        // Passwordless WebAuthn login requires User Verification (UV flag: PIN or biometric)
+        // unless the user's password was also verified as the first factor
+        const authCheck = await verifyAuthenticatorData(authDataBytes, expectedRpId, {
+          requireUserVerification: !passwordVerified,
+        });
         if (!authCheck.ok) {
-          await recordFailedLoginAttempt(db, user);
           return respond({ error: authCheck.error }, { status: 401 });
         }
 
         const storedSignCount = Number(matchedKey.sign_count || 0);
         if (storedSignCount > 0 && authCheck.signCount <= storedSignCount) {
-          await recordFailedLoginAttempt(db, user);
           return respond(
             { error: "Security key signature counter anomaly detected" },
             { status: 401 }
@@ -4615,7 +5569,6 @@ async function handleRequest(request, env, ctx, url) {
         }
 
         if (!isValid) {
-          await recordFailedLoginAttempt(db, user);
           return respond(
             { error: "Security key signature verification failed" },
             { status: 401 }
@@ -4646,17 +5599,21 @@ async function handleRequest(request, env, ctx, url) {
 
         await clearFailedLoginAttempts(db, user.username);
         const session = await createUserSession(db, request, user.username);
+        const sessionCookie = buildSessionCookieHeader(request, session.token);
 
         const adminFlag = isUserAdmin(user);
-        return respond({
-          success: true,
-          token: session.token,
-          expires_at: session.expires_at,
-          username: user.username,
-          role: adminFlag ? "admin" : user.role || "user",
-          is_admin: adminFlag,
-          status: accountStatus,
-        });
+        return respond(
+          {
+            success: true,
+            token: session.token,
+            expires_at: session.expires_at,
+            username: user.username,
+            role: adminFlag ? "admin" : user.role || "user",
+            is_admin: adminFlag,
+            status: accountStatus,
+          },
+          sessionCookie ? { headers: { "Set-Cookie": sessionCookie } } : {}
+        );
       } catch (err) {
         return serverErrorResponse(err, "POST /api/webauthn/login-verify", db);
       }
@@ -5380,7 +6337,9 @@ async function handleRequest(request, env, ctx, url) {
         // 2. If a flight_number was provided and either origin_iata or visitedCode is missing, look up the flight route
         let resolvedRoute = null;
         if (cleanFlightNumber && (!origCode || !visitedCode)) {
-          resolvedRoute = await resolveFlightRoute(db, cleanFlightNumber);
+          resolvedRoute = await resolveFlightRoute(db, cleanFlightNumber, {
+            allowDbUpsert: true,
+          });
           if (resolvedRoute) {
             if (!origCode && resolvedRoute.origin_iata) {
               origCode = resolvedRoute.origin_iata;
@@ -5814,7 +6773,9 @@ async function handleRequest(request, env, ctx, url) {
           body.origin_iata === undefined &&
           (!nextOrigin || (!nextDestIata && !nextIata))
         ) {
-          const resolvedRoute = await resolveFlightRoute(db, nextFlightNumber);
+          const resolvedRoute = await resolveFlightRoute(db, nextFlightNumber, {
+            allowDbUpsert: true,
+          });
           if (resolvedRoute) {
             if (!nextOrigin) {
               nextOrigin = resolvedRoute.origin_iata || nextOrigin;
@@ -6004,7 +6965,13 @@ async function handleRequest(request, env, ctx, url) {
     ) {
       return new Response(
         "Airport Tracker API is running. Endpoints: POST /api/login, POST /api/2fa/totp/setup, POST /api/webauthn/*, GET/POST/PATCH/DELETE /api/visits, GET /api/stats, GET/POST /api/airports",
-        { status: 200, headers: PUBLIC_CORS_HEADERS }
+        {
+          status: 200,
+          headers: {
+            ...PUBLIC_CORS_HEADERS,
+            "Content-Type": "text/plain; charset=utf-8",
+          },
+        }
       );
     }
 

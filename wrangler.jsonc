@@ -23,8 +23,11 @@
 		"vars": {
 			"GITHUB_CLIENT_ID": "Ov23li6QFlqXfQQIVmy9",
 			"GOOGLE_CLIENT_ID": "1032843537938-k3gfcmfvrp0fgigpc2kss4psrjiepki7.apps.googleusercontent.com",
-			"MICROSOFT_CLIENT_ID": "d8009171-216d-45d7-8b91-de11a2d23f26"
+			"MICROSOFT_CLIENT_ID": "d8009171-216d-45d7-8b91-de11a2d23f26",
+			"WEBAUTHN_RP_ID": "charlie-meader.com"
 		},
+		// Security recommendation: run `npx wrangler d1 create airport-db-preview` and replace
+		// preview database_id below so preview builds are isolated from production D1 data.
 		"d1_databases": [
 			{
 				"binding": "DB",
@@ -55,12 +58,13 @@
 		"GITHUB_CLIENT_ID": "Ov23li6QFlqXfQQIVmy9",
 		"GOOGLE_CLIENT_ID": "1032843537938-k3gfcmfvrp0fgigpc2kss4psrjiepki7.apps.googleusercontent.com",
 		"MICROSOFT_CLIENT_ID": "d8009171-216d-45d7-8b91-de11a2d23f26",
+		"WEBAUTHN_RP_ID": "charlie-meader.com"
 	},
 	"d1_databases": [
 		{
-		"binding": "DB",
-		"database_name": "airport-db",
-		"database_id": "5053fd79-d967-4875-a9bf-9aff4b3549b5"
+			"binding": "DB",
+			"database_name": "airport-db",
+			"database_id": "5053fd79-d967-4875-a9bf-9aff4b3549b5"
 		}
 	],
 	"ratelimits": [

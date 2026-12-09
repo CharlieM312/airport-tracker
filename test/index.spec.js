@@ -126,13 +126,18 @@ async function signOidcJwt(claims, privateKey, kid = "test-oidc-key-1") {
 	return `${header}.${payload}.${sig}`;
 }
 
-async function buildAuthenticatorData(rpId, signCount = 1, userPresent = true) {
+async function buildAuthenticatorData(
+	rpId,
+	signCount = 1,
+	userPresent = true,
+	userVerified = true
+) {
 	const rpIdHash = new Uint8Array(
 		await crypto.subtle.digest("SHA-256", new TextEncoder().encode(rpId))
 	);
 	const authData = new Uint8Array(37);
 	authData.set(rpIdHash, 0);
-	authData[32] = userPresent ? 0x01 : 0x00;
+	authData[32] = (userPresent ? 0x01 : 0x00) | (userVerified ? 0x04 : 0x00);
 	new DataView(authData.buffer).setUint32(33, signCount, false);
 	return authData;
 }
@@ -554,6 +559,7 @@ describe("airport tracker worker", () => {
 			body: JSON.stringify({
 				credential_id: credentialId,
 				public_key: publicKeyBase64Url,
+				authenticator_data: bytesToBase64Url(regAuthData),
 				client_data_json: bytesToBase64Url(
 					new TextEncoder().encode(
 						JSON.stringify({
@@ -1229,6 +1235,7 @@ describe("airport tracker worker", () => {
 			"0006_oauth_and_admin_approval.sql",
 			"0007_security_hardening.sql",
 			"0008_api_hardening_and_indexes.sql",
+			"0009_security_audit_fixes.sql",
 		]);
 
 		// Seeded airports from 0004_airports_and_flights.sql exist out of the box
@@ -1272,20 +1279,35 @@ describe("airport tracker worker", () => {
 		);
 		expect(allowedPreflight.headers.get("Vary")).toBe("Origin");
 
-		const allowedLocalLogin = await SELF.fetch("http://example.com/api/login", {
+		// 4. Localhost Origin is blocked against non-loopback production hosts by default,
+		//    but allowed when the Worker itself is running on loopback (`wrangler dev`)
+		const blockedProdLocalhost = await SELF.fetch("https://charlie-meader.com/api/login", {
 			method: "POST",
 			headers: {
 				"Content-Type": "application/json",
 				Origin: "http://localhost:5173",
+				"CF-Connecting-IP": "203.0.113.10",
 			},
 			body: JSON.stringify({ username: "nobody", password: "wrong" }),
 		});
-		expect(allowedLocalLogin.status).toBe(401);
-		expect(allowedLocalLogin.headers.get("Access-Control-Allow-Origin")).toBe(
+		expect(blockedProdLocalhost.status).toBe(403);
+		expect(blockedProdLocalhost.headers.get("Access-Control-Allow-Origin")).toBeNull();
+
+		const allowedLocalDevLogin = await SELF.fetch("http://localhost:8787/api/login", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Origin: "http://localhost:5173",
+				"CF-Connecting-IP": "127.0.0.1",
+			},
+			body: JSON.stringify({ username: "nobody", password: "wrong" }),
+		});
+		expect(allowedLocalDevLogin.status).toBe(401);
+		expect(allowedLocalDevLogin.headers.get("Access-Control-Allow-Origin")).toBe(
 			"http://localhost:5173"
 		);
-		expect(allowedLocalLogin.headers.get("Vary")).toBe("Origin");
-		expect(allowedLocalLogin.headers.get("Cache-Control")).toBe("no-store");
+		expect(allowedLocalDevLogin.headers.get("Vary")).toBe("Origin");
+		expect(allowedLocalDevLogin.headers.get("Cache-Control")).toBe("no-store");
 
 		// 5. Untrusted browser Origin is blocked with 403 on both OPTIONS preflight and POST auth/write requests
 		const evilPreflight = await SELF.fetch("http://example.com/api/login", {
@@ -1308,5 +1330,379 @@ describe("airport tracker worker", () => {
 		});
 		expect(evilLogin.status).toBe(403);
 		expect(evilLogin.headers.get("Access-Control-Allow-Origin")).toBeNull();
+	});
+
+	it("enforces security audit fixes: session revocation, hashed tokens, TOTP replay defense, WebAuthn UV & lockout isolation, OIDC audience/nonce/email checks, and payload limits", async () => {
+		await env.DB.prepare("DELETE FROM webauthn_challenges").run();
+		await env.DB.prepare("DELETE FROM user_sessions").run();
+		await env.DB.prepare("DELETE FROM user_api_keys").run();
+		await env.DB.prepare("DELETE FROM user_passkeys").run();
+		await env.DB.prepare("DELETE FROM user_oauth_accounts").run();
+		await env.DB.prepare("DELETE FROM oauth_states").run();
+		await env.DB.prepare("DELETE FROM users").run();
+
+		await env.DB.prepare(
+			"INSERT INTO users (username, password, role, status) VALUES ('CharlieM312', 'AuditSecurePass123!', 'admin', 'approved')"
+		).run();
+
+		const ipHeaders = {
+			"Content-Type": "application/json",
+			"CF-Connecting-IP": "203.0.113.77",
+		};
+
+		// 1. HTTPS login issues HttpOnly __Host-atk_session cookie, stores SHA-256 hashed session token, and sets HSTS/CSP/XFO headers
+		const devA = await SELF.fetch("https://charlie-meader.com/api/login", {
+			method: "POST",
+			headers: ipHeaders,
+			body: JSON.stringify({ username: "CharlieM312", password: "AuditSecurePass123!" }),
+		});
+		expect(devA.status).toBe(200);
+		expect(devA.headers.get("Strict-Transport-Security")).toContain("max-age=63072000");
+		expect(devA.headers.get("X-Frame-Options")).toBe("DENY");
+		expect(devA.headers.get("Content-Security-Policy")).toContain("default-src 'none'");
+		expect(devA.headers.get("Set-Cookie")).toContain("__Host-atk_session=");
+		expect(devA.headers.get("Set-Cookie")).toContain("HttpOnly");
+		const { token: tokenA } = await devA.json();
+
+		const devB = await SELF.fetch("https://charlie-meader.com/api/login", {
+			method: "POST",
+			headers: ipHeaders,
+			body: JSON.stringify({ username: "CharlieM312", password: "AuditSecurePass123!" }),
+		});
+		const { token: tokenB } = await devB.json();
+
+		// Verify raw token is NOT stored in user_sessions or users.session_token
+		const rawStored = await env.DB.prepare(
+			"SELECT token FROM user_sessions WHERE token = ? OR token = ?"
+		)
+			.bind(tokenA, tokenB)
+			.first();
+		expect(rawStored).toBeNull();
+		const userRowCheck = await env.DB.prepare(
+			"SELECT session_token FROM users WHERE username = 'CharlieM312'"
+		).first();
+		expect(userRowCheck.session_token).toBeNull();
+
+		// Revoking the most recent session (tokenB) from Device A immediately invalidates tokenB (F-01 regression test)
+		const revokeOthers = await SELF.fetch(
+			"https://charlie-meader.com/api/sessions?all_others=true",
+			{
+				method: "DELETE",
+				headers: { Authorization: `Bearer ${tokenA}`, "CF-Connecting-IP": "203.0.113.77" },
+			}
+		);
+		expect(revokeOthers.status).toBe(200);
+
+		const useRevokedB = await SELF.fetch("https://charlie-meader.com/api/2fa/status", {
+			headers: { Authorization: `Bearer ${tokenB}` },
+		});
+		expect(useRevokedB.status).toBe(401);
+
+		// 2. Step-up re-authentication required to mint an `admin`-scoped API key (F-06)
+		const noStepUpAdminKey = await SELF.fetch("https://charlie-meader.com/api/api-keys", {
+			method: "POST",
+			headers: { ...ipHeaders, Authorization: `Bearer ${tokenA}` },
+			body: JSON.stringify({ label: "Backdoor Key", scopes: ["admin"] }),
+		});
+		expect(noStepUpAdminKey.status).toBe(401);
+
+		const stepUpAdminKey = await SELF.fetch("https://charlie-meader.com/api/api-keys", {
+			method: "POST",
+			headers: { ...ipHeaders, Authorization: `Bearer ${tokenA}` },
+			body: JSON.stringify({
+				label: "Verified Admin Key",
+				scopes: ["admin"],
+				current_password: "AuditSecurePass123!",
+			}),
+		});
+		expect(stepUpAdminKey.status).toBe(201);
+		const { api_key: adminAtk } = await stepUpAdminKey.json();
+
+		// Even an `admin`-scoped API key cannot mint new API keys or disable 2FA (requires interactive session)
+		const atkMintKey = await SELF.fetch("https://charlie-meader.com/api/api-keys", {
+			method: "POST",
+			headers: { ...ipHeaders, Authorization: `Bearer ${adminAtk}` },
+			body: JSON.stringify({ label: "Chained Key" }),
+		});
+		expect(atkMintKey.status).toBe(403);
+
+		// 3. TOTP 6-digit code replay within the same 30s window is blocked (F-06)
+		const totpSetup = await (
+			await SELF.fetch("https://charlie-meader.com/api/2fa/totp/setup", {
+				method: "POST",
+				headers: { Authorization: `Bearer ${tokenA}` },
+			})
+		).json();
+		const otpCode = await generateTotpCodeForTest(totpSetup.secret);
+		const totpActivate = await SELF.fetch("https://charlie-meader.com/api/2fa/totp/verify", {
+			method: "POST",
+			headers: { ...ipHeaders, Authorization: `Bearer ${tokenA}` },
+			body: JSON.stringify({ code: otpCode }),
+		});
+		expect(totpActivate.status).toBe(200);
+
+		const firstTotpLogin = await SELF.fetch("https://charlie-meader.com/api/login", {
+			method: "POST",
+			headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.78" },
+			body: JSON.stringify({
+				username: "CharlieM312",
+				password: "AuditSecurePass123!",
+				totp_code: otpCode,
+			}),
+		});
+		expect(firstTotpLogin.status).toBe(200);
+
+		// Replaying the exact same OTP code on a second login attempt is rejected with 401
+		const replayedTotpLogin = await SELF.fetch("https://charlie-meader.com/api/login", {
+			method: "POST",
+			headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.78" },
+			body: JSON.stringify({
+				username: "CharlieM312",
+				password: "AuditSecurePass123!",
+				totp_code: otpCode,
+			}),
+		});
+		expect(replayedTotpLogin.status).toBe(401);
+
+		// Disable TOTP for WebAuthn & lockout isolation test
+		await SELF.fetch("https://charlie-meader.com/api/2fa/totp", {
+			method: "DELETE",
+			headers: { Authorization: `Bearer ${tokenA}` },
+		});
+
+		// 4. WebAuthn requires User Verification (UV) for passwordless login AND remains usable during password brute-force lockout (F-02, F-07)
+		const regOpts = await (
+			await SELF.fetch("https://charlie-meader.com/api/webauthn/register-options", {
+				method: "POST",
+				headers: { Authorization: `Bearer ${tokenA}`, Origin: "https://charlie-meader.com" },
+			})
+		).json();
+		const keyPair = await crypto.subtle.generateKey(
+			{ name: "ECDSA", namedCurve: "P-256" },
+			true,
+			["sign", "verify"]
+		);
+		const spkiB64 = bytesToBase64Url(
+			new Uint8Array(await crypto.subtle.exportKey("spki", keyPair.publicKey))
+		);
+		const regAuth = await buildAuthenticatorData("charlie-meader.com", 1, true, true);
+		const regRes = await SELF.fetch("https://charlie-meader.com/api/webauthn/register-verify", {
+			method: "POST",
+			headers: {
+				...ipHeaders,
+				Authorization: `Bearer ${tokenA}`,
+				Origin: "https://charlie-meader.com",
+			},
+			body: JSON.stringify({
+				credential_id: "audit-passkey-1",
+				public_key: spkiB64,
+				authenticator_data: bytesToBase64Url(regAuth),
+				client_data_json: bytesToBase64Url(
+					new TextEncoder().encode(
+						JSON.stringify({
+							type: "webauthn.create",
+							challenge: regOpts.challenge,
+							origin: "https://charlie-meader.com",
+						})
+					)
+				),
+			}),
+		});
+		expect(regRes.status).toBe(200);
+
+		// Trigger password brute-force lockout (replayedTotpLogin above was failure #1, so 4 more bad passwords reach 5 -> 429)
+		// and verify 401 responses do not leak `remaining_attempts` for username enumeration
+		for (let i = 0; i < 4; i++) {
+			const badPw = await SELF.fetch("https://charlie-meader.com/api/login", {
+				method: "POST",
+				headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.79" },
+				body: JSON.stringify({ username: "CharlieM312", password: "WrongPassword!" }),
+			});
+			if (i < 3) {
+				expect(badPw.status).toBe(401);
+				const errBody = await badPw.json();
+				expect(errBody.remaining_attempts).toBeUndefined();
+			} else {
+				expect(badPw.status).toBe(429);
+			}
+		}
+
+		// Two concurrent WebAuthn login-options requests do NOT overwrite each other, and UP-only (no UV, no password) is rejected (401)
+		const loginOpt1 = await (
+			await SELF.fetch("https://charlie-meader.com/api/webauthn/login-options", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Origin: "https://charlie-meader.com",
+					"CF-Connecting-IP": "203.0.113.80",
+				},
+				body: JSON.stringify({ username: "CharlieM312" }),
+			})
+		).json();
+		const loginOpt2 = await (
+			await SELF.fetch("https://charlie-meader.com/api/webauthn/login-options", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Origin: "https://charlie-meader.com",
+					"CF-Connecting-IP": "203.0.113.80",
+				},
+				body: JSON.stringify({ username: "CharlieM312" }),
+			})
+		).json();
+
+		// Attempt loginOpt2 WITHOUT UV flag (userVerified = false) -> rejected with 401
+		const noUvAuth = await buildAuthenticatorData("charlie-meader.com", 2, true, false);
+		const noUvClient = new TextEncoder().encode(
+			JSON.stringify({
+				type: "webauthn.get",
+				challenge: loginOpt2.challenge,
+				origin: "https://charlie-meader.com",
+			})
+		);
+		const noUvHash = new Uint8Array(await crypto.subtle.digest("SHA-256", noUvClient));
+		const noUvSigned = new Uint8Array(noUvAuth.length + noUvHash.length);
+		noUvSigned.set(noUvAuth, 0);
+		noUvSigned.set(noUvHash, noUvAuth.length);
+		const noUvSig = p1363ToDerSignature(
+			new Uint8Array(
+				await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, keyPair.privateKey, noUvSigned)
+			)
+		);
+		const noUvRes = await SELF.fetch("https://charlie-meader.com/api/webauthn/login-verify", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Origin: "https://charlie-meader.com",
+				"CF-Connecting-IP": "203.0.113.80",
+			},
+			body: JSON.stringify({
+				username: "CharlieM312",
+				credential_id: "audit-passkey-1",
+				authenticator_data: bytesToBase64Url(noUvAuth),
+				client_data_json: bytesToBase64Url(noUvClient),
+				signature: bytesToBase64Url(noUvSig),
+			}),
+		});
+		expect(noUvRes.status).toBe(401);
+
+		// Earlier loginOpt1 STILL works (not overwritten!) with UV = true EVEN WHILE password login is locked out!
+		const uvAuth = await buildAuthenticatorData("charlie-meader.com", 3, true, true);
+		const uvClient = new TextEncoder().encode(
+			JSON.stringify({
+				type: "webauthn.get",
+				challenge: loginOpt1.challenge,
+				origin: "https://charlie-meader.com",
+			})
+		);
+		const uvHash = new Uint8Array(await crypto.subtle.digest("SHA-256", uvClient));
+		const uvSigned = new Uint8Array(uvAuth.length + uvHash.length);
+		uvSigned.set(uvAuth, 0);
+		uvSigned.set(uvHash, uvAuth.length);
+		const uvSig = p1363ToDerSignature(
+			new Uint8Array(
+				await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, keyPair.privateKey, uvSigned)
+			)
+		);
+		const uvRes = await SELF.fetch("https://charlie-meader.com/api/webauthn/login-verify", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Origin: "https://charlie-meader.com",
+				"CF-Connecting-IP": "203.0.113.80",
+			},
+			body: JSON.stringify({
+				username: "CharlieM312",
+				credential_id: "audit-passkey-1",
+				authenticator_data: bytesToBase64Url(uvAuth),
+				client_data_json: bytesToBase64Url(uvClient),
+				signature: bytesToBase64Url(uvSig),
+			}),
+		});
+		expect(uvRes.status).toBe(200);
+
+		// 5. OIDC fails closed when APPLE_CLIENT_ID is unconfigured (503), rejects email_verified: false (401), and rejects untrusted redirect_uri (400)
+		const badRedirectOpts = await SELF.fetch(
+			"https://charlie-meader.com/api/oauth/options?provider=google&redirect_uri=https://evil.example/cb",
+			{ headers: { "CF-Connecting-IP": "203.0.113.81" } }
+		);
+		expect(badRedirectOpts.status).toBe(400);
+
+		const oidc = await generateOidcSigningSetup("audit-oidc-kid");
+		const oidcEnv = { ...env, OIDC_TEST_JWKS: oidc.jwks };
+		const callOidc = async (reqUrl, init) => {
+			const ctx = createExecutionContext();
+			const res = await worker.fetch(new Request(reqUrl, init), oidcEnv, ctx);
+			await waitOnExecutionContext(ctx);
+			return res;
+		};
+
+		const appleOpts = await (
+			await callOidc("https://charlie-meader.com/api/oauth/options?provider=apple", {
+				headers: { "CF-Connecting-IP": "203.0.113.81" },
+			})
+		).json();
+		const appleJwt = await signOidcJwt(
+			{
+				iss: "https://appleid.apple.com",
+				aud: "com.some.other.app",
+				sub: "apple-user-1",
+				exp: Math.floor(Date.now() / 1000) + 3600,
+			},
+			oidc.privateKey,
+			oidc.kid
+		);
+		const appleRes = await callOidc("https://charlie-meader.com/api/oauth/login", {
+			method: "POST",
+			headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.81" },
+			body: JSON.stringify({ provider: "apple", state: appleOpts.state, id_token: appleJwt }),
+		});
+		expect(appleRes.status).toBe(503);
+
+		const googleOpts = await (
+			await callOidc("https://charlie-meader.com/api/oauth/options?provider=google", {
+				headers: { "CF-Connecting-IP": "203.0.113.81" },
+			})
+		).json();
+		const unverifiedEmailJwt = await signOidcJwt(
+			{
+				iss: "https://accounts.google.com",
+				aud: env.GOOGLE_CLIENT_ID,
+				sub: "google-unverified-1",
+				email: "spoof@example.com",
+				email_verified: false,
+				nonce: googleOpts.nonce,
+				exp: Math.floor(Date.now() / 1000) + 3600,
+			},
+			oidc.privateKey,
+			oidc.kid
+		);
+		const unverifiedRes = await callOidc("https://charlie-meader.com/api/oauth/login", {
+			method: "POST",
+			headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.81" },
+			body: JSON.stringify({
+				provider: "google",
+				state: googleOpts.state,
+				id_token: unverifiedEmailJwt,
+			}),
+		});
+		expect(unverifiedRes.status).toBe(401);
+
+		// 6. Malformed x-d1-bookmark returns 400 and oversized JSON payload (>256 KB) returns 413
+		const badBookmarkRes = await SELF.fetch("https://charlie-meader.com/api/health", {
+			headers: { "x-d1-bookmark": "invalid bookmark with spaces & $pecial!" },
+		});
+		expect(badBookmarkRes.status).toBe(400);
+
+		const hugePayload = JSON.stringify({ notes: "A".repeat(270 * 1024) });
+		const oversizedRes = await SELF.fetch("https://charlie-meader.com/api/visits", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: `Bearer ${tokenA}`,
+			},
+			body: hugePayload,
+		});
+		expect(oversizedRes.status).toBe(413);
 	});
 });

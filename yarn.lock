@@ -89,7 +89,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@cloudflare/vitest-plugin@npm:^1.11.1":
+"@cloudflare/vitest-plugin@npm:^1.11.3":
   version: 1.11.3
   resolution: "@cloudflare/vitest-plugin@npm:1.11.3"
   dependencies:
@@ -1146,7 +1146,7 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "airport-tracker@workspace:."
   dependencies:
-    "@cloudflare/vitest-plugin": "npm:^1.11.1"
+    "@cloudflare/vitest-plugin": "npm:^1.11.3"
     "@vitest/coverage-v8": "npm:5.1.2"
     eslint: "npm:^10.17.0"
     eslint-formatter-summary: "npm:^2.0.2"
@@ -2721,17 +2721,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"undici@npm:8.13.1":
+"undici@npm:8.13.1, undici@npm:^8.4.1":
   version: 8.13.1
   resolution: "undici@npm:8.13.1"
   checksum: 10c0/ee202b4da4f4a663e723696c6d6f6f27f3424aaddd652ceccf1062beaddce171809445cbdbedc50dcd53f0119a1fe8ce20f7c5d320039e71915418dfc98b58a0
-  languageName: node
-  linkType: hard
-
-"undici@npm:^8.4.1":
-  version: 8.12.4
-  resolution: "undici@npm:8.12.4"
-  checksum: 10c0/2a83590ce3347ca4e8fb83917bd7ad1d0bcb72ecb6d1a5066f01a89b4941becac569412aa27d7318119ea1a20d217018cce535f8eeed3c1b307d87426f96cfe3
   languageName: node
   linkType: hard
 

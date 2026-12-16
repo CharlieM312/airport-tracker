@@ -89,7 +89,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@cloudflare/vitest-plugin@npm:^1.11.1":
+"@cloudflare/vitest-plugin@npm:^1.11.3":
   version: 1.11.3
   resolution: "@cloudflare/vitest-plugin@npm:1.11.3"
   dependencies:
@@ -1146,7 +1146,7 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "airport-tracker@workspace:."
   dependencies:
-    "@cloudflare/vitest-plugin": "npm:^1.11.1"
+    "@cloudflare/vitest-plugin": "npm:^1.11.3"
     "@vitest/coverage-v8": "npm:5.1.2"
     eslint: "npm:^10.17.0"
     eslint-formatter-summary: "npm:^2.0.2"

@@ -1705,4 +1705,146 @@ describe("airport tracker worker", () => {
 		});
 		expect(oversizedRes.status).toBe(413);
 	});
+
+	it("bypasses edge cache on Cache-Control/x-d1-bookmark/_t, synchronously invalidates visit caches on mutations, and syncs destination_iata on PATCH /api/visits", async () => {
+		await env.DB.prepare("DELETE FROM airport_visits").run();
+		await env.DB.prepare("DELETE FROM airports").run();
+		await env.DB.prepare("DELETE FROM users").run();
+
+		await env.DB.batch([
+			env.DB.prepare(
+				"INSERT INTO users (username, password, role, status) VALUES ('CharlieM312', 'CacheFixPass123!', 'admin', 'approved')"
+			),
+			env.DB.prepare(
+				"INSERT INTO airports (iata_code, name, city, country, latitude, longitude) VALUES ('LHR', 'London Heathrow', 'London', 'UK', 51.47, -0.4543)"
+			),
+			env.DB.prepare(
+				"INSERT INTO airports (iata_code, name, city, country, latitude, longitude) VALUES ('HAM', 'Hamburg Airport', 'Hamburg', 'DE', 53.6304, 9.9882)"
+			),
+			env.DB.prepare(
+				"INSERT INTO airports (iata_code, name, city, country, latitude, longitude) VALUES ('FRA', 'Frankfurt Airport', 'Frankfurt', 'DE', 50.0333, 8.5706)"
+			),
+		]);
+
+		const loginRes = await SELF.fetch("https://charlie-meader.com/api/login", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"CF-Connecting-IP": "203.0.113.99",
+			},
+			body: JSON.stringify({ username: "CharlieM312", password: "CacheFixPass123!" }),
+		});
+		expect(loginRes.status).toBe(200);
+		const { token } = await loginRes.json();
+
+		// 1. Create initial visit LHR -> HAM (iata_code = HAM, destination_iata = HAM)
+		const createRes = await SELF.fetch("https://charlie-meader.com/api/visits", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: `Bearer ${token}`,
+			},
+			body: JSON.stringify({
+				iata_code: "HAM",
+				origin_iata: "LHR",
+				visit_date: "2026-12-20",
+			}),
+		});
+		expect(createRes.status).toBe(200);
+		const createdVisit = await createRes.json();
+		expect(createdVisit.iata_code).toBe("HAM");
+		expect(createdVisit.destination_iata).toBe("HAM");
+		const initialDistanceKm = createdVisit.distance_km;
+
+		// Warm edge caches for /api/visits, /api/visits/airports?distinct=true, and /api/stats
+		const warmVisits = await SELF.fetch(
+			"https://charlie-meader.com/api/visits?username=CharlieM312"
+		);
+		expect(warmVisits.headers.get("Cache-Control")).toContain("public");
+		expect((await warmVisits.json())[0].destination_iata).toBe("HAM");
+
+		const warmAirports = await SELF.fetch(
+			"https://charlie-meader.com/api/visits/airports?username=CharlieM312&distinct=true"
+		);
+		expect((await warmAirports.json())[0].iata_code).toBe("HAM");
+
+		const warmStats = await SELF.fetch(
+			"https://charlie-meader.com/api/stats?username=CharlieM312"
+		);
+		expect((await warmStats.json()).total_distance_km).toBe(initialDistanceKm);
+
+		// 2. PATCH /api/visits/:id changing only `iata_code` ("HAM" -> "FRA", omitting destination_iata)
+		//    must sync destination_iata to "FRA", recalculate distance_km, and synchronously invalidate all 3 cached endpoints
+		const patchRes = await SELF.fetch(
+			`https://charlie-meader.com/api/visits/${createdVisit.id}`,
+			{
+				method: "PATCH",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: `Bearer ${token}`,
+				},
+				body: JSON.stringify({ iata_code: "FRA" }),
+			}
+		);
+		expect(patchRes.status).toBe(200);
+		const patchBody = await patchRes.json();
+		expect(patchBody.iata_code).toBe("FRA");
+		expect(patchBody.destination_iata).toBe("FRA");
+		expect(patchBody.distance_km).not.toBe(initialDistanceKm);
+
+		// Immediate standard GET requests (even without no-cache) see FRA right away across all 3 endpoints
+		const afterPatchVisits = await (
+			await SELF.fetch("https://charlie-meader.com/api/visits?username=CharlieM312")
+		).json();
+		expect(afterPatchVisits[0].iata_code).toBe("FRA");
+		expect(afterPatchVisits[0].destination_iata).toBe("FRA");
+
+		const afterPatchAirports = await (
+			await SELF.fetch(
+				"https://charlie-meader.com/api/visits/airports?username=CharlieM312&distinct=true"
+			)
+		).json();
+		expect(afterPatchAirports[0].iata_code).toBe("FRA");
+
+		const afterPatchStats = await (
+			await SELF.fetch("https://charlie-meader.com/api/stats?username=CharlieM312")
+		).json();
+		expect(afterPatchStats.total_distance_km).toBe(patchBody.distance_km);
+
+		// 3. Mutate D1 directly out-of-band (simulating another colo / replica write while caches.default still holds FRA)
+		//    and verify Cache-Control: no-cache, x-d1-bookmark, and ?_t=... all bypass caches.default and return no-store
+		await env.DB.prepare(
+			"UPDATE airport_visits SET notes = 'direct-d1-update' WHERE id = ?"
+		)
+			.bind(createdVisit.id)
+			.run();
+
+		// Standard cached GET still returns cached copy (notes === null)
+		const cachedStill = await (
+			await SELF.fetch("https://charlie-meader.com/api/visits?username=CharlieM312")
+		).json();
+		expect(cachedStill[0].notes).toBeNull();
+
+		// Cache-Control: no-cache bypasses caches.default and does not overwrite public cache with no-store response
+		const freshNoCacheRes = await SELF.fetch(
+			"https://charlie-meader.com/api/visits?username=CharlieM312",
+			{ headers: { "Cache-Control": "no-cache" } }
+		);
+		expect(freshNoCacheRes.headers.get("Cache-Control")).toBe("no-store");
+		expect((await freshNoCacheRes.json())[0].notes).toBe("direct-d1-update");
+
+		// x-d1-bookmark header also bypasses caches.default across /api/visits, /api/visits/airports, and /api/stats
+		const freshBookmarkRes = await SELF.fetch(
+			"https://charlie-meader.com/api/visits?username=CharlieM312",
+			{ headers: { "x-d1-bookmark": "first-unconstrained" } }
+		);
+		expect(freshBookmarkRes.headers.get("Cache-Control")).toBe("no-store");
+		expect((await freshBookmarkRes.json())[0].notes).toBe("direct-d1-update");
+
+		const freshCacheBusterRes = await SELF.fetch(
+			"https://charlie-meader.com/api/visits?username=CharlieM312&_t=1797972000000"
+		);
+		expect(freshCacheBusterRes.headers.get("Cache-Control")).toBe("no-store");
+		expect((await freshCacheBusterRes.json())[0].notes).toBe("direct-d1-update");
+	});
 });

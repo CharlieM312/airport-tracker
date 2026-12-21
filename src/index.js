@@ -2198,8 +2198,32 @@ async function authenticateRequest(
 let visitCacheEpoch = 1;
 let airportsCacheEpoch = 1;
 
-function buildVersionedCacheKey(url, domain = "visits") {
-  const epoch = domain === "airports" ? airportsCacheEpoch : visitCacheEpoch;
+function getCacheEpochMetaRequest(origin, domain = "visits") {
+  return new Request(`${origin}/__edge_cache/__meta/${domain}`, {
+    method: "GET",
+  });
+}
+
+async function getCurrentCacheEpoch(cache, origin, domain = "visits") {
+  const fallback =
+    domain === "airports" ? String(airportsCacheEpoch) : String(visitCacheEpoch);
+  if (!cache || typeof cache.match !== "function") {
+    return fallback;
+  }
+  try {
+    const metaRes = await cache.match(getCacheEpochMetaRequest(origin, domain));
+    if (metaRes) {
+      const text = (await metaRes.text()).trim();
+      if (text) return text;
+    }
+  } catch {
+    // Fallback to isolate epoch if Cache API lookup fails
+  }
+  return fallback;
+}
+
+async function buildVersionedCacheKey(cache, url, domain = "visits") {
+  const epoch = await getCurrentCacheEpoch(cache, url.origin, domain);
   return new Request(
     `${url.origin}/__edge_cache/v${epoch}${url.pathname}${url.search}`,
     { method: "GET" }
@@ -2207,34 +2231,129 @@ function buildVersionedCacheKey(url, domain = "visits") {
 }
 
 /**
- * Invalidate cached GET responses when visit data changes (bumps cache epoch to invalidate
- * all parameterized/paginated URLs and purges canonical edge URLs).
+ * Invalidate cached GET responses when visit data changes:
+ * 1. Deletes exact versioned (`/__edge_cache/v${prevEpoch}/...`) and canonical URLs from `caches.default`.
+ * 2. Publishes a new colo-shared epoch marker into `caches.default` so all isolates in the colo
+ *    immediately bypass stale parameterized/paginated cache entries as well.
  */
-function invalidateVisitCaches(cache, origin, usernames = []) {
+async function invalidateVisitCaches(cache, origin, usernames = []) {
+  const prevInMemEpoch = String(visitCacheEpoch);
+  const prevSharedEpoch = await getCurrentCacheEpoch(cache, origin, "visits");
   visitCacheEpoch += 1;
-  const urlsToPurge = new Set([
-    `${origin}/api/visits`,
-    `${origin}/api/visits/airports`,
-    `${origin}/api/visits/airports?distinct=true`,
-    `${origin}/api/stats`,
+  const nextEpoch = `${Date.now()}-${visitCacheEpoch}`;
+
+  const epochsToDelete = new Set([prevInMemEpoch, prevSharedEpoch]);
+  const pathsToPurge = new Set([
+    "/api/visits",
+    "/api/visits?limit=50",
+    "/api/visits?limit=100",
+    "/api/visits?limit=200",
+    "/api/visits?limit=500",
+    "/api/visits/airports",
+    "/api/visits/airports?distinct=true",
+    "/api/stats",
   ]);
 
   for (const username of usernames) {
     if (username) {
       const encoded = encodeURIComponent(username);
-      urlsToPurge.add(`${origin}/api/visits?username=${encoded}`);
-      urlsToPurge.add(`${origin}/api/visits/airports?username=${encoded}`);
-      urlsToPurge.add(`${origin}/api/visits/airports?username=${encoded}&distinct=true`);
-      urlsToPurge.add(`${origin}/api/stats?username=${encoded}`);
+      pathsToPurge.add(`/api/visits?username=${encoded}`);
+      pathsToPurge.add(`/api/visits?username=${encoded}&limit=50`);
+      pathsToPurge.add(`/api/visits?username=${encoded}&limit=100`);
+      pathsToPurge.add(`/api/visits?username=${encoded}&limit=200`);
+      pathsToPurge.add(`/api/visits?username=${encoded}&limit=500`);
+      pathsToPurge.add(`/api/visits/airports?username=${encoded}`);
+      pathsToPurge.add(`/api/visits/airports?username=${encoded}&distinct=true`);
+      pathsToPurge.add(`/api/stats?username=${encoded}`);
     }
   }
 
-  return Promise.all([...urlsToPurge].map((u) => cache.delete(u)));
+  const ops = [];
+  if (cache && typeof cache.put === "function") {
+    ops.push(
+      cache
+        .put(
+          getCacheEpochMetaRequest(origin, "visits"),
+          new Response(nextEpoch, {
+            status: 200,
+            headers: {
+              "Content-Type": "text/plain; charset=utf-8",
+              "Cache-Control": "public, max-age=86400, s-maxage=86400",
+            },
+          })
+        )
+        .catch(() => {})
+    );
+  }
+
+  if (cache && typeof cache.delete === "function") {
+    for (const pathAndQuery of pathsToPurge) {
+      ops.push(
+        cache
+          .delete(new Request(`${origin}${pathAndQuery}`, { method: "GET" }))
+          .catch(() => {})
+      );
+      for (const ep of epochsToDelete) {
+        ops.push(
+          cache
+            .delete(
+              new Request(`${origin}/__edge_cache/v${ep}${pathAndQuery}`, {
+                method: "GET",
+              })
+            )
+            .catch(() => {})
+        );
+      }
+    }
+  }
+
+  await Promise.all(ops);
 }
 
-function invalidateAirportCaches(cache, origin) {
+async function invalidateAirportCaches(cache, origin) {
+  const prevInMemEpoch = String(airportsCacheEpoch);
+  const prevSharedEpoch = await getCurrentCacheEpoch(cache, origin, "airports");
   airportsCacheEpoch += 1;
-  return cache.delete(`${origin}/api/airports`);
+  const nextEpoch = `${Date.now()}-${airportsCacheEpoch}`;
+
+  const ops = [];
+  if (cache && typeof cache.put === "function") {
+    ops.push(
+      cache
+        .put(
+          getCacheEpochMetaRequest(origin, "airports"),
+          new Response(nextEpoch, {
+            status: 200,
+            headers: {
+              "Content-Type": "text/plain; charset=utf-8",
+              "Cache-Control": "public, max-age=86400, s-maxage=86400",
+            },
+          })
+        )
+        .catch(() => {})
+    );
+  }
+
+  if (cache && typeof cache.delete === "function") {
+    ops.push(
+      cache
+        .delete(new Request(`${origin}/api/airports`, { method: "GET" }))
+        .catch(() => {})
+    );
+    for (const ep of new Set([prevInMemEpoch, prevSharedEpoch])) {
+      ops.push(
+        cache
+          .delete(
+            new Request(`${origin}/__edge_cache/v${ep}/api/airports`, {
+              method: "GET",
+            })
+          )
+          .catch(() => {})
+      );
+    }
+  }
+
+  await Promise.all(ops);
 }
 
 /**
@@ -2874,9 +2993,22 @@ async function handleRequest(request, env, ctx, url) {
     }
     const respond = (data, init = {}) => jsonResponse(data, init, db);
 
-    const cacheHeaders = (extraHeaders = {}) => ({
+    const reqCacheControl = (request.headers.get("Cache-Control") || "").toLowerCase();
+    const reqPragma = (request.headers.get("Pragma") || "").toLowerCase();
+    const hasClientBookmark = Boolean(rawBookmark && rawBookmark.trim());
+    const hasCacheBusterParam = url.searchParams.has("_t");
+    const bypassEdgeCache =
+      hasClientBookmark ||
+      hasCacheBusterParam ||
+      reqCacheControl.includes("no-cache") ||
+      reqCacheControl.includes("no-store") ||
+      reqPragma.includes("no-cache");
+
+    const cacheHeaders = (extraHeaders = {}, noStore = false) => ({
       ...PUBLIC_CORS_HEADERS,
-      "Cache-Control": "public, max-age=60, s-maxage=300, stale-while-revalidate=600",
+      "Cache-Control": noStore
+        ? "no-store"
+        : "public, max-age=60, s-maxage=300, stale-while-revalidate=600",
       ...(typeof db.getBookmark === "function" && db.getBookmark()
         ? { "x-d1-bookmark": db.getBookmark() }
         : {}),
@@ -4055,9 +4187,10 @@ async function handleRequest(request, env, ctx, url) {
               );
             }
             finalUsername = renameResult.username;
-            ctx.waitUntil(
-              invalidateVisitCaches(cache, url.origin, [targetUsername, finalUsername])
-            );
+            await invalidateVisitCaches(cache, url.origin, [
+              targetUsername,
+              finalUsername,
+            ]);
           }
 
           return respond({
@@ -4113,7 +4246,7 @@ async function handleRequest(request, env, ctx, url) {
             return respond({ error: "User not found" }, { status: 404 });
           }
 
-          ctx.waitUntil(invalidateVisitCaches(cache, url.origin, [targetUsername]));
+          await invalidateVisitCaches(cache, url.origin, [targetUsername]);
 
           return respond({
             success: true,
@@ -4167,12 +4300,10 @@ async function handleRequest(request, env, ctx, url) {
         }
 
         if (renameResult.changed) {
-          ctx.waitUntil(
-            invalidateVisitCaches(cache, url.origin, [
-              user.username,
-              renameResult.username,
-            ])
-          );
+          await invalidateVisitCaches(cache, url.origin, [
+            user.username,
+            renameResult.username,
+          ]);
         }
 
         return respond({
@@ -5624,9 +5755,11 @@ async function handleRequest(request, env, ctx, url) {
     // =========================================================================
     if (request.method === "GET" && url.pathname === "/api/visits") {
       try {
-        const cacheKey = buildVersionedCacheKey(url, "visits");
-        const cached = await cache.match(cacheKey);
-        if (cached) return cached;
+        const cacheKey = await buildVersionedCacheKey(cache, url, "visits");
+        if (!bypassEdgeCache) {
+          const cached = await cache.match(cacheKey);
+          if (cached) return cached;
+        }
 
         const username = url.searchParams.get("username");
         const limitParam = parseInt(url.searchParams.get("limit") || "100", 10);
@@ -5719,8 +5852,12 @@ async function handleRequest(request, env, ctx, url) {
             ? { "x-next-cursor": `${lastRow.visit_date}:${lastRow.id}` }
             : {};
 
-        const response = Response.json(rows, { headers: cacheHeaders(extraHeaders) });
-        ctx.waitUntil(cache.put(cacheKey, response.clone()));
+        const response = Response.json(rows, {
+          headers: cacheHeaders(extraHeaders, bypassEdgeCache),
+        });
+        if (!bypassEdgeCache) {
+          ctx.waitUntil(cache.put(cacheKey, response.clone()));
+        }
         return response;
       } catch (err) {
         return serverErrorResponse(err, "GET /api/visits", db);
@@ -5732,9 +5869,11 @@ async function handleRequest(request, env, ctx, url) {
     // =========================================================================
     if (request.method === "GET" && url.pathname === "/api/visits/airports") {
       try {
-        const cacheKey = buildVersionedCacheKey(url, "visits");
-        const cached = await cache.match(cacheKey);
-        if (cached) return cached;
+        const cacheKey = await buildVersionedCacheKey(cache, url, "visits");
+        if (!bypassEdgeCache) {
+          const cached = await cache.match(cacheKey);
+          if (cached) return cached;
+        }
 
         const username = url.searchParams.get("username");
         const distinct = url.searchParams.get("distinct") === "true";
@@ -5756,9 +5895,13 @@ async function handleRequest(request, env, ctx, url) {
         }
 
         const { results } = await db.prepare(query).bind(...params).all();
-        const response = Response.json(results, { headers: cacheHeaders() });
+        const response = Response.json(results, {
+          headers: cacheHeaders({}, bypassEdgeCache),
+        });
 
-        ctx.waitUntil(cache.put(cacheKey, response.clone()));
+        if (!bypassEdgeCache) {
+          ctx.waitUntil(cache.put(cacheKey, response.clone()));
+        }
         return response;
       } catch (err) {
         return serverErrorResponse(err, "GET /api/visits/airports", db);
@@ -5770,9 +5913,11 @@ async function handleRequest(request, env, ctx, url) {
     // =========================================================================
     if (request.method === "GET" && url.pathname === "/api/stats") {
       try {
-        const cacheKey = buildVersionedCacheKey(url, "visits");
-        const cached = await cache.match(cacheKey);
-        if (cached) return cached;
+        const cacheKey = await buildVersionedCacheKey(cache, url, "visits");
+        if (!bypassEdgeCache) {
+          const cached = await cache.match(cacheKey);
+          if (cached) return cached;
+        }
 
         const username = url.searchParams.get("username");
         const whereClause = username ? "WHERE v.username = ?" : "";
@@ -5909,8 +6054,12 @@ async function handleRequest(request, env, ctx, url) {
           visits_by_year: byYearRes.results || [],
         };
 
-        const response = Response.json(statsPayload, { headers: cacheHeaders() });
-        ctx.waitUntil(cache.put(cacheKey, response.clone()));
+        const response = Response.json(statsPayload, {
+          headers: cacheHeaders({}, bypassEdgeCache),
+        });
+        if (!bypassEdgeCache) {
+          ctx.waitUntil(cache.put(cacheKey, response.clone()));
+        }
         return response;
       } catch (err) {
         return serverErrorResponse(err, "GET /api/stats", db);
@@ -5933,9 +6082,11 @@ async function handleRequest(request, env, ctx, url) {
       if (rateLimitErr) return rateLimitErr;
 
       try {
-        const cacheKey = buildVersionedCacheKey(url, "airports");
-        const cached = await cache.match(cacheKey);
-        if (cached) return cached;
+        const cacheKey = await buildVersionedCacheKey(cache, url, "airports");
+        if (!bypassEdgeCache) {
+          const cached = await cache.match(cacheKey);
+          if (cached) return cached;
+        }
 
         const pathFlight = url.pathname.startsWith("/api/flights/")
           ? decodeURIComponent(url.pathname.slice("/api/flights/".length))
@@ -5975,8 +6126,12 @@ async function handleRequest(request, env, ctx, url) {
           );
         }
 
-        const response = Response.json(route, { headers: cacheHeaders() });
-        ctx.waitUntil(cache.put(cacheKey, response.clone()));
+        const response = Response.json(route, {
+          headers: cacheHeaders({}, bypassEdgeCache),
+        });
+        if (!bypassEdgeCache) {
+          ctx.waitUntil(cache.put(cacheKey, response.clone()));
+        }
         return response;
       } catch (err) {
         return serverErrorResponse(err, "GET /api/flights", db);
@@ -5988,9 +6143,11 @@ async function handleRequest(request, env, ctx, url) {
     // =========================================================================
     if (request.method === "GET" && url.pathname === "/api/airports") {
       try {
-        const cacheKey = buildVersionedCacheKey(url, "airports");
-        const cached = await cache.match(cacheKey);
-        if (cached) return cached;
+        const cacheKey = await buildVersionedCacheKey(cache, url, "airports");
+        if (!bypassEdgeCache) {
+          const cached = await cache.match(cacheKey);
+          if (cached) return cached;
+        }
 
         const code = url.searchParams.get("code");
         const search = url.searchParams.get("search");
@@ -6032,8 +6189,12 @@ async function handleRequest(request, env, ctx, url) {
             limitParam,
             maxKmParam
           );
-          const response = Response.json(nearest, { headers: cacheHeaders() });
-          ctx.waitUntil(cache.put(cacheKey, response.clone()));
+          const response = Response.json(nearest, {
+            headers: cacheHeaders({}, bypassEdgeCache),
+          });
+          if (!bypassEdgeCache) {
+            ctx.waitUntil(cache.put(cacheKey, response.clone()));
+          }
           return response;
         }
 
@@ -6052,8 +6213,12 @@ async function handleRequest(request, env, ctx, url) {
         query += " ORDER BY iata_code ASC LIMIT 200";
 
         const { results } = await db.prepare(query).bind(...params).all();
-        const response = Response.json(results, { headers: cacheHeaders() });
-        ctx.waitUntil(cache.put(cacheKey, response.clone()));
+        const response = Response.json(results, {
+          headers: cacheHeaders({}, bypassEdgeCache),
+        });
+        if (!bypassEdgeCache) {
+          ctx.waitUntil(cache.put(cacheKey, response.clone()));
+        }
         return response;
       } catch (err) {
         return serverErrorResponse(err, "GET /api/airports", db);
@@ -6178,7 +6343,7 @@ async function handleRequest(request, env, ctx, url) {
         const results = await db.batch(batchStatements);
         const totalChanges = results.reduce((acc, r) => acc + (r.meta?.changes || 0), 0);
 
-        ctx.waitUntil(invalidateAirportCaches(cache, url.origin));
+        await invalidateAirportCaches(cache, url.origin);
         return respond({ success: true, count: batchStatements.length, changes: totalChanges });
       } catch (err) {
         return serverErrorResponse(err, "POST /api/airports", db);
@@ -6458,7 +6623,7 @@ async function handleRequest(request, env, ctx, url) {
           )
           .run();
 
-        ctx.waitUntil(invalidateVisitCaches(cache, url.origin, [username]));
+        await invalidateVisitCaches(cache, url.origin, [username]);
 
         const hasRoute = origCode && flightDestCode && origCode !== flightDestCode;
         const routeLabel = hasRoute
@@ -6651,7 +6816,7 @@ async function handleRequest(request, env, ctx, url) {
         const batchResults = await db.batch(statements);
         const totalInserted = batchResults.reduce((sum, r) => sum + (r.meta?.changes || 0), 0);
 
-        ctx.waitUntil(invalidateVisitCaches(cache, url.origin, [...affectedUsers]));
+        await invalidateVisitCaches(cache, url.origin, [...affectedUsers]);
 
         return respond({
           success: true,
@@ -6735,9 +6900,15 @@ async function handleRequest(request, env, ctx, url) {
           );
         }
 
+        const prevIata = existing.iata_code
+          ? String(existing.iata_code).trim().toUpperCase()
+          : "";
+        const prevDest = existing.destination_iata
+          ? String(existing.destination_iata).trim().toUpperCase()
+          : null;
         const nextIata = body.iata_code
           ? String(body.iata_code).trim().toUpperCase()
-          : existing.iata_code;
+          : prevIata;
         let nextOrigin =
           body.origin_iata !== undefined
             ? body.origin_iata
@@ -6749,7 +6920,18 @@ async function handleRequest(request, env, ctx, url) {
             ? body.destination_iata
               ? String(body.destination_iata).trim().toUpperCase()
               : null
-            : existing.destination_iata || null;
+            : prevDest;
+
+        // If the caller edited iata_code without explicitly specifying destination_iata,
+        // keep destination_iata synced whenever it previously mirrored existing.iata_code
+        if (
+          body.destination_iata === undefined &&
+          nextIata !== prevIata &&
+          (!prevDest || prevDest === prevIata)
+        ) {
+          nextDestIata = nextIata;
+        }
+
         const nextFlightNumber =
           body.flight_number !== undefined
             ? body.flight_number
@@ -6831,7 +7013,10 @@ async function handleRequest(request, env, ctx, url) {
                 destAirport.latitude,
                 destAirport.longitude
               )
-            : body.origin_iata === null
+            : !nextOrigin ||
+              (origAirport &&
+                destAirport &&
+                origAirport.iata_code === destAirport.iata_code)
             ? null
             : existing.distance_km ?? null;
 
@@ -6871,13 +7056,17 @@ async function handleRequest(request, env, ctx, url) {
           )
           .run();
 
-        ctx.waitUntil(
-          invalidateVisitCaches(cache, url.origin, [existing.username, nextUsername])
-        );
+        await invalidateVisitCaches(cache, url.origin, [
+          existing.username,
+          nextUsername,
+        ]);
 
         return respond({
           success: true,
           id: visitId,
+          iata_code: nextIata,
+          origin_iata: nextOrigin,
+          destination_iata: nextDestIata,
           changes: info.meta.changes,
           distance_km: nextDistanceKm,
         });
@@ -6948,7 +7137,7 @@ async function handleRequest(request, env, ctx, url) {
           .bind(id)
           .run();
 
-        ctx.waitUntil(invalidateVisitCaches(cache, url.origin, [existing.username]));
+        await invalidateVisitCaches(cache, url.origin, [existing.username]);
 
         return respond({ success: true, changes: info.meta.changes });
       } catch (err) {

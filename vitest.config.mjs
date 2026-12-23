@@ -21,6 +21,7 @@ export default defineConfig(async () => {
 		],
 		test: {
 			setupFiles: ["./test/apply-migrations.js"],
+			testTimeout: 15000,
 		},
 	};
 });

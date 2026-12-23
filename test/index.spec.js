@@ -1155,25 +1155,51 @@ describe("airport tracker worker", () => {
 			}),
 		});
 
-		// Page 1 (limit=2) returns 2 rows + x-next-cursor (`2026-08-10:<id>`)
+		// Authenticated Page 1 (limit=2) returns 2 rows with visit_date + compound x-next-cursor (`2026-08-10:<id>`)
 		const page1Res = await SELF.fetch(
-			"http://example.com/api/visits?username=CharlieM312&limit=2"
+			"http://example.com/api/visits?username=CharlieM312&limit=2",
+			{ headers: { Authorization: `Bearer ${token}` } }
 		);
 		expect(page1Res.status).toBe(200);
 		const page1 = await page1Res.json();
 		expect(page1.length).toBe(2);
+		expect(page1[0].visit_date).toBe("2026-08-10");
 		const nextCursor = page1Res.headers.get("x-next-cursor");
 		expect(nextCursor).toMatch(/^2026-08-10:\d+$/);
 
-		// Page 2 using compound cursor returns the remaining 1 flight from the same date!
+		// Authenticated Page 2 using compound cursor returns the remaining 1 flight from the same date!
 		const page2Res = await SELF.fetch(
-			`http://example.com/api/visits?username=CharlieM312&limit=2&before=${encodeURIComponent(nextCursor)}`
+			`http://example.com/api/visits?username=CharlieM312&limit=2&before=${encodeURIComponent(nextCursor)}`,
+			{ headers: { Authorization: `Bearer ${token}` } }
 		);
 		expect(page2Res.status).toBe(200);
 		const page2 = await page2Res.json();
 		expect(page2.length).toBe(1);
 		expect(page2[0].id).not.toBe(page1[0].id);
 		expect(page2[0].id).not.toBe(page1[1].id);
+
+		// Unauthenticated Page 1 (limit=2) hides visit_date (`null`) and emits an ID-only x-next-cursor (`<id>`)
+		const anonPage1Res = await SELF.fetch(
+			"http://example.com/api/visits?username=CharlieM312&limit=2"
+		);
+		expect(anonPage1Res.status).toBe(200);
+		const anonPage1 = await anonPage1Res.json();
+		expect(anonPage1.length).toBe(2);
+		expect(anonPage1[0].visit_date).toBeNull();
+		const anonCursor = anonPage1Res.headers.get("x-next-cursor");
+		expect(anonCursor).toMatch(/^\d+$/);
+
+		// Unauthenticated Page 2 paginates via ID cursor, while date-based `before` probing is rejected with 401
+		const anonPage2Res = await SELF.fetch(
+			`http://example.com/api/visits?username=CharlieM312&limit=2&before=${encodeURIComponent(anonCursor)}`
+		);
+		expect(anonPage2Res.status).toBe(200);
+		expect((await anonPage2Res.json()).length).toBe(1);
+
+		const anonDateProbeRes = await SELF.fetch(
+			"http://example.com/api/visits?username=CharlieM312&before=2026-08-10"
+		);
+		expect(anonDateProbeRes.status).toBe(401);
 
 		// Deleting a visit immediately invalidates parameterized `?username=...&limit=2` edge cache
 		await SELF.fetch(`http://example.com/api/visits/${page1[0].id}`, {
@@ -1846,5 +1872,114 @@ describe("airport tracker worker", () => {
 		);
 		expect(freshCacheBusterRes.headers.get("Cache-Control")).toBe("no-store");
 		expect((await freshCacheBusterRes.json())[0].notes).toBe("direct-d1-update");
+	});
+
+	it("hides visit dates across /api/visits, /api/visits/airports, and /api/stats for unauthenticated users while showing them to authenticated users without cache leaks", async () => {
+		await env.DB.prepare("DELETE FROM airport_visits").run();
+		await env.DB.prepare("DELETE FROM airports").run();
+		await env.DB.prepare("DELETE FROM users").run();
+
+		await env.DB.batch([
+			env.DB.prepare(
+				"INSERT INTO users (username, password, role, status) VALUES ('CharlieM312', 'DatePrivacyPass123!', 'admin', 'approved')"
+			),
+			env.DB.prepare(
+				"INSERT INTO airports (iata_code, name, city, country, latitude, longitude) VALUES ('LHR', 'London Heathrow', 'London', 'UK', 51.47, -0.4543)"
+			),
+			env.DB.prepare(
+				"INSERT INTO airports (iata_code, name, city, country, latitude, longitude) VALUES ('JFK', 'JFK International', 'New York', 'USA', 40.6413, -73.7781)"
+			),
+		]);
+
+		const loginRes = await SELF.fetch("https://charlie-meader.com/api/login", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"CF-Connecting-IP": "203.0.113.105",
+			},
+			body: JSON.stringify({ username: "CharlieM312", password: "DatePrivacyPass123!" }),
+		});
+		expect(loginRes.status).toBe(200);
+		const { token } = await loginRes.json();
+
+		await SELF.fetch("https://charlie-meader.com/api/visits", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: `Bearer ${token}`,
+			},
+			body: JSON.stringify({
+				iata_code: "JFK",
+				origin_iata: "LHR",
+				visit_date: "2026-12-23",
+				notes: "Holiday flight",
+			}),
+		});
+
+		// 1. Authenticated GET requests first: return full dates with `private, no-store` and NEVER populate public edge cache
+		const authVisitsRes = await SELF.fetch(
+			"https://charlie-meader.com/api/visits?username=CharlieM312",
+			{
+				headers: {
+					Authorization: `Bearer ${token}`,
+					Origin: "https://charlie-meader.com",
+				},
+			}
+		);
+		expect(authVisitsRes.status).toBe(200);
+		expect(authVisitsRes.headers.get("Cache-Control")).toBe("private, no-store");
+		expect(authVisitsRes.headers.get("Access-Control-Allow-Origin")).toBe(
+			"https://charlie-meader.com"
+		);
+		const authVisits = await authVisitsRes.json();
+		expect(authVisits[0].visit_date).toBe("2026-12-23");
+
+		const authAirportsRes = await SELF.fetch(
+			"https://charlie-meader.com/api/visits/airports?username=CharlieM312&distinct=true",
+			{ headers: { Authorization: `Bearer ${token}` } }
+		);
+		expect(authAirportsRes.headers.get("Cache-Control")).toBe("private, no-store");
+		expect((await authAirportsRes.json())[0].last_visit_date).toBe("2026-12-23");
+
+		const authStatsRes = await SELF.fetch(
+			"https://charlie-meader.com/api/stats?username=CharlieM312",
+			{ headers: { Authorization: `Bearer ${token}` } }
+		);
+		expect(authStatsRes.headers.get("Cache-Control")).toBe("private, no-store");
+		const authStats = await authStatsRes.json();
+		expect(authStats.first_visit_date).toBe("2026-12-23");
+		expect(authStats.last_visit_date).toBe("2026-12-23");
+		expect(authStats.visits_by_year).toEqual([
+			{ year: "2026", visit_count: 1, unique_airports: 1 },
+		]);
+
+		// 2. Subsequent unauthenticated GET requests receive null/empty dates (and Vary: Authorization)
+		const publicVisitsRes = await SELF.fetch(
+			"https://charlie-meader.com/api/visits?username=CharlieM312"
+		);
+		expect(publicVisitsRes.status).toBe(200);
+		expect(publicVisitsRes.headers.get("Vary")).toContain("Authorization");
+		const publicVisits = await publicVisitsRes.json();
+		expect(publicVisits.length).toBe(1);
+		expect(publicVisits[0].iata_code).toBe("JFK");
+		expect(publicVisits[0].visit_date).toBeNull();
+
+		const publicAirportsRes = await SELF.fetch(
+			"https://charlie-meader.com/api/visits/airports?username=CharlieM312&distinct=true"
+		);
+		const publicAirports = await publicAirportsRes.json();
+		expect(publicAirports[0].iata_code).toBe("JFK");
+		expect(publicAirports[0].visit_count).toBe(1);
+		expect(publicAirports[0].last_visit_date).toBeNull();
+
+		const publicStatsRes = await SELF.fetch(
+			"https://charlie-meader.com/api/stats?username=CharlieM312"
+		);
+		const publicStats = await publicStatsRes.json();
+		expect(publicStats.total_visits).toBe(1);
+		expect(publicStats.unique_airports).toBe(1);
+		expect(publicStats.first_visit_date).toBeNull();
+		expect(publicStats.last_visit_date).toBeNull();
+		expect(publicStats.visits_by_year).toEqual([]);
 	});
 });

@@ -175,16 +175,23 @@ function attachCorsOriginHeaders(response, allowOriginValue) {
   if (!allowOriginValue) {
     return response;
   }
+  const existingVary = response.headers.get("Vary") || "";
+  const hasOriginVary = existingVary
+    .split(",")
+    .map((v) => v.trim().toLowerCase())
+    .includes("origin");
   if (
     response.headers.get("Access-Control-Allow-Origin") === allowOriginValue &&
-    (allowOriginValue === "*" || response.headers.get("Vary") === "Origin")
+    (allowOriginValue === "*" || hasOriginVary)
   ) {
     return response;
   }
   const headers = new Headers(response.headers);
   headers.set("Access-Control-Allow-Origin", allowOriginValue);
   if (allowOriginValue !== "*") {
-    headers.set("Vary", "Origin");
+    if (!hasOriginVary) {
+      headers.set("Vary", existingVary ? `${existingVary}, Origin` : "Origin");
+    }
     headers.set("Access-Control-Allow-Credentials", "true");
   }
   if (!headers.has("X-Content-Type-Options")) {
@@ -2195,6 +2202,23 @@ async function authenticateRequest(
   };
 }
 
+/**
+ * Optionally authenticate a read request without failing unauthenticated callers.
+ * Used on public visit/stats endpoints to determine whether visit dates may be shown.
+ */
+async function getOptionalAuthenticatedUser(request, env, db, ctx = null) {
+  const authHeader = request.headers.get("Authorization");
+  const hasBearer = Boolean(authHeader && authHeader.startsWith("Bearer ") && authHeader.slice("Bearer ".length).trim());
+  const hasCookie = Boolean(
+    readCookieValue(request.headers.get("Cookie"), SESSION_COOKIE_NAME)
+  );
+  if (!hasBearer && !hasCookie) {
+    return { user: null, attemptedAuth: false };
+  }
+  const { user } = await authenticateRequest(request, env, db, ctx, null);
+  return { user: user || null, attemptedAuth: true };
+}
+
 let visitCacheEpoch = 1;
 let airportsCacheEpoch = 1;
 
@@ -2947,10 +2971,26 @@ export default {
     }
 
     const publicRead = isPublicReadRoute(request.method, url.pathname);
+    const hasAuthCredentials = Boolean(
+      request.headers.get("Authorization") ||
+        readCookieValue(request.headers.get("Cookie"), SESSION_COOKIE_NAME)
+    );
     let allowOriginValue = null;
 
-    if (publicRead) {
+    if (publicRead && !hasAuthCredentials) {
       allowOriginValue = "*";
+    } else if (publicRead && hasAuthCredentials) {
+      if (originHeader) {
+        if (!isAllowedBrowserOrigin(originHeader, url, env)) {
+          return jsonResponse(
+            { error: "Forbidden: Cross-origin authenticated request from untrusted origin blocked" },
+            { status: 403 }
+          );
+        }
+        allowOriginValue = originHeader;
+      } else {
+        allowOriginValue = "*";
+      }
     } else if (originHeader) {
       if (!isAllowedBrowserOrigin(originHeader, url, env)) {
         return jsonResponse(
@@ -3004,11 +3044,18 @@ async function handleRequest(request, env, ctx, url) {
       reqCacheControl.includes("no-store") ||
       reqPragma.includes("no-cache");
 
-    const cacheHeaders = (extraHeaders = {}, noStore = false) => ({
-      ...PUBLIC_CORS_HEADERS,
-      "Cache-Control": noStore
+    const cacheHeaders = (
+      extraHeaders = {},
+      noStore = false,
+      isPrivateAuth = false
+    ) => ({
+      ...(isPrivateAuth ? RESTRICTED_BASE_HEADERS : PUBLIC_CORS_HEADERS),
+      "Cache-Control": isPrivateAuth
+        ? "private, no-store"
+        : noStore
         ? "no-store"
         : "public, max-age=60, s-maxage=300, stale-while-revalidate=600",
+      Vary: "Authorization",
       ...(typeof db.getBookmark === "function" && db.getBookmark()
         ? { "x-d1-bookmark": db.getBookmark() }
         : {}),
@@ -5751,12 +5798,21 @@ async function handleRequest(request, env, ctx, url) {
     }
 
     // =========================================================================
-    // GET /api/visits - Public read access (with airport metadata join & keyset pagination)
+    // GET /api/visits - Public read access (visit_date shown only to authenticated users)
     // =========================================================================
     if (request.method === "GET" && url.pathname === "/api/visits") {
       try {
+        const { user: viewer, attemptedAuth } = await getOptionalAuthenticatedUser(
+          request,
+          env,
+          db,
+          ctx
+        );
+        const isAuthenticated = Boolean(viewer);
+        const skipEdgeCache = bypassEdgeCache || isAuthenticated || attemptedAuth;
+
         const cacheKey = await buildVersionedCacheKey(cache, url, "visits");
-        if (!bypassEdgeCache) {
+        if (!skipEdgeCache) {
           const cached = await cache.match(cacheKey);
           if (cached) return cached;
         }
@@ -5771,26 +5827,55 @@ async function handleRequest(request, env, ctx, url) {
         let beforeId = null;
 
         if (rawBefore) {
-          const colonIdx = rawBefore.indexOf(":");
-          if (colonIdx !== -1) {
-            beforeDate = rawBefore.slice(0, colonIdx).trim();
-            const parsedCursorId = Number(rawBefore.slice(colonIdx + 1).trim());
-            if (!Number.isInteger(parsedCursorId) || parsedCursorId <= 0) {
+          const trimmedBefore = rawBefore.trim();
+          if (!isAuthenticated) {
+            // Unauthenticated callers paginate strictly by numeric visit ID so visit_date cannot be probed
+            if (/^\d+$/.test(trimmedBefore)) {
+              const parsedId = Number(trimmedBefore);
+              if (!Number.isInteger(parsedId) || parsedId <= 0) {
+                return respond(
+                  { error: "Invalid cursor format for 'before'. Expected a positive visit id" },
+                  { status: 400 }
+                );
+              }
+              beforeId = parsedId;
+            } else {
               return respond(
-                { error: "Invalid cursor format for 'before'. Expected YYYY-MM-DD or YYYY-MM-DD:<id>" },
+                { error: "Unauthorized: Filtering or paginating visits by date requires authentication" },
+                { status: 401 }
+              );
+            }
+          } else {
+            const colonIdx = trimmedBefore.indexOf(":");
+            if (colonIdx !== -1) {
+              beforeDate = trimmedBefore.slice(0, colonIdx).trim();
+              const parsedCursorId = Number(trimmedBefore.slice(colonIdx + 1).trim());
+              if (!Number.isInteger(parsedCursorId) || parsedCursorId <= 0) {
+                return respond(
+                  { error: "Invalid cursor format for 'before'. Expected YYYY-MM-DD or YYYY-MM-DD:<id>" },
+                  { status: 400 }
+                );
+              }
+              beforeId = parsedCursorId;
+            } else if (/^\d+$/.test(trimmedBefore)) {
+              const parsedId = Number(trimmedBefore);
+              if (!Number.isInteger(parsedId) || parsedId <= 0) {
+                return respond(
+                  { error: "Invalid cursor format for 'before'" },
+                  { status: 400 }
+                );
+              }
+              beforeId = parsedId;
+            } else {
+              beforeDate = trimmedBefore;
+            }
+
+            if (beforeDate && !isValidIsoDate(beforeDate)) {
+              return respond(
+                { error: "Invalid 'before' date parameter. Expected ISO format YYYY-MM-DD" },
                 { status: 400 }
               );
             }
-            beforeId = parsedCursorId;
-          } else {
-            beforeDate = rawBefore.trim();
-          }
-
-          if (!isValidIsoDate(beforeDate)) {
-            return respond(
-              { error: "Invalid 'before' date parameter. Expected ISO format YYYY-MM-DD" },
-              { status: 400 }
-            );
           }
         }
 
@@ -5812,22 +5897,30 @@ async function handleRequest(request, env, ctx, url) {
           conditions.push("v.username = ?");
           params.push(username);
         }
-        if (beforeDate && beforeId != null) {
+        if (isAuthenticated && beforeDate && beforeId != null) {
           conditions.push("(v.visit_date < ? OR (v.visit_date = ? AND v.id < ?))");
           params.push(beforeDate, beforeDate, beforeId);
-        } else if (beforeDate) {
+        } else if (isAuthenticated && beforeDate) {
           conditions.push("v.visit_date < ?");
           params.push(beforeDate);
+        } else if (beforeId != null) {
+          conditions.push("v.id < ?");
+          params.push(beforeId);
         }
         const whereClause = conditions.length > 0 ? ` WHERE ${conditions.join(" AND ")}` : "";
         params.push(limit);
+
+        const dateSelectExpr = isAuthenticated ? "v.visit_date" : "NULL AS visit_date";
+        const orderByExpr = isAuthenticated
+          ? "v.visit_date DESC, v.id DESC"
+          : "v.id DESC";
 
         const query = `
           SELECT
             v.id,
             v.iata_code,
             COALESCE(v.airport_name, a.name) AS airport_name,
-            v.visit_date,
+            ${dateSelectExpr},
             v.username,
             v.notes,
             v.origin_iata,
@@ -5841,21 +5934,28 @@ async function handleRequest(request, env, ctx, url) {
           FROM airport_visits v
           LEFT JOIN airports a ON v.iata_code = a.iata_code
           ${whereClause}
-          ORDER BY v.visit_date DESC, v.id DESC
+          ORDER BY ${orderByExpr}
           LIMIT ?
         `;
         const { results } = await db.prepare(query).bind(...params).all();
         const rows = results || [];
         const lastRow = rows.length === limit ? rows[rows.length - 1] : null;
-        const extraHeaders =
-          lastRow && lastRow.visit_date && lastRow.id != null
-            ? { "x-next-cursor": `${lastRow.visit_date}:${lastRow.id}` }
-            : {};
+        let extraHeaders = {};
+        if (lastRow && lastRow.id != null) {
+          extraHeaders =
+            isAuthenticated && lastRow.visit_date
+              ? { "x-next-cursor": `${lastRow.visit_date}:${lastRow.id}` }
+              : { "x-next-cursor": String(lastRow.id) };
+        }
 
         const response = Response.json(rows, {
-          headers: cacheHeaders(extraHeaders, bypassEdgeCache),
+          headers: cacheHeaders(
+            extraHeaders,
+            skipEdgeCache,
+            isAuthenticated || attemptedAuth
+          ),
         });
-        if (!bypassEdgeCache) {
+        if (!skipEdgeCache) {
           ctx.waitUntil(cache.put(cacheKey, response.clone()));
         }
         return response;
@@ -5865,12 +5965,21 @@ async function handleRequest(request, env, ctx, url) {
     }
 
     // =========================================================================
-    // GET /api/visits/airports - Public read access (visited airports list)
+    // GET /api/visits/airports - Public read access (last_visit_date hidden unless authenticated)
     // =========================================================================
     if (request.method === "GET" && url.pathname === "/api/visits/airports") {
       try {
+        const { user: viewer, attemptedAuth } = await getOptionalAuthenticatedUser(
+          request,
+          env,
+          db,
+          ctx
+        );
+        const isAuthenticated = Boolean(viewer);
+        const skipEdgeCache = bypassEdgeCache || isAuthenticated || attemptedAuth;
+
         const cacheKey = await buildVersionedCacheKey(cache, url, "visits");
-        if (!bypassEdgeCache) {
+        if (!skipEdgeCache) {
           const cached = await cache.match(cacheKey);
           if (cached) return cached;
         }
@@ -5879,7 +5988,9 @@ async function handleRequest(request, env, ctx, url) {
         const distinct = url.searchParams.get("distinct") === "true";
 
         let query = distinct
-          ? "SELECT iata_code, MAX(visit_date) AS last_visit_date, COUNT(*) AS visit_count FROM airport_visits"
+          ? isAuthenticated
+            ? "SELECT iata_code, MAX(visit_date) AS last_visit_date, COUNT(*) AS visit_count FROM airport_visits"
+            : "SELECT iata_code, NULL AS last_visit_date, COUNT(*) AS visit_count FROM airport_visits"
           : "SELECT iata_code FROM airport_visits";
         const params = [];
 
@@ -5889,17 +6000,25 @@ async function handleRequest(request, env, ctx, url) {
         }
 
         if (distinct) {
-          query += " GROUP BY iata_code ORDER BY last_visit_date DESC";
+          query += isAuthenticated
+            ? " GROUP BY iata_code ORDER BY last_visit_date DESC"
+            : " GROUP BY iata_code ORDER BY visit_count DESC, iata_code ASC";
         } else {
-          query += " ORDER BY visit_date DESC, id DESC";
+          query += isAuthenticated
+            ? " ORDER BY visit_date DESC, id DESC"
+            : " ORDER BY id DESC";
         }
 
         const { results } = await db.prepare(query).bind(...params).all();
         const response = Response.json(results, {
-          headers: cacheHeaders({}, bypassEdgeCache),
+          headers: cacheHeaders(
+            {},
+            skipEdgeCache,
+            isAuthenticated || attemptedAuth
+          ),
         });
 
-        if (!bypassEdgeCache) {
+        if (!skipEdgeCache) {
           ctx.waitUntil(cache.put(cacheKey, response.clone()));
         }
         return response;
@@ -5909,12 +6028,21 @@ async function handleRequest(request, env, ctx, url) {
     }
 
     // =========================================================================
-    // GET /api/stats - Travel stats & total distance flown (uses db.batch)
+    // GET /api/stats - Travel stats & total distance flown (visit dates hidden unless authenticated)
     // =========================================================================
     if (request.method === "GET" && url.pathname === "/api/stats") {
       try {
+        const { user: viewer, attemptedAuth } = await getOptionalAuthenticatedUser(
+          request,
+          env,
+          db,
+          ctx
+        );
+        const isAuthenticated = Boolean(viewer);
+        const skipEdgeCache = bypassEdgeCache || isAuthenticated || attemptedAuth;
+
         const cacheKey = await buildVersionedCacheKey(cache, url, "visits");
-        if (!bypassEdgeCache) {
+        if (!skipEdgeCache) {
           const cached = await cache.match(cacheKey);
           if (cached) return cached;
         }
@@ -5925,17 +6053,29 @@ async function handleRequest(request, env, ctx, url) {
 
         const summaryStmt = db
           .prepare(
-            `SELECT
-              COUNT(*) AS total_visits,
-              COUNT(DISTINCT v.iata_code) AS unique_airports,
-              COUNT(DISTINCT a.country) AS unique_countries,
-              MIN(v.visit_date) AS first_visit_date,
-              MAX(v.visit_date) AS last_visit_date
-            FROM airport_visits v
-            LEFT JOIN airports a ON v.iata_code = a.iata_code
-            ${whereClause}`
+            isAuthenticated
+              ? `SELECT
+                  COUNT(*) AS total_visits,
+                  COUNT(DISTINCT v.iata_code) AS unique_airports,
+                  COUNT(DISTINCT a.country) AS unique_countries,
+                  MIN(v.visit_date) AS first_visit_date,
+                  MAX(v.visit_date) AS last_visit_date
+                FROM airport_visits v
+                LEFT JOIN airports a ON v.iata_code = a.iata_code
+                ${whereClause}`
+              : `SELECT
+                  COUNT(*) AS total_visits,
+                  COUNT(DISTINCT v.iata_code) AS unique_airports,
+                  COUNT(DISTINCT a.country) AS unique_countries
+                FROM airport_visits v
+                LEFT JOIN airports a ON v.iata_code = a.iata_code
+                ${whereClause}`
           )
           .bind(...bindParams);
+
+        const topAirportsOrderExpr = isAuthenticated
+          ? "visit_count DESC, MAX(v.visit_date) DESC"
+          : "visit_count DESC, v.iata_code ASC";
 
         const topAirportsStmt = db
           .prepare(
@@ -5949,7 +6089,7 @@ async function handleRequest(request, env, ctx, url) {
             LEFT JOIN airports a ON v.iata_code = a.iata_code
             ${whereClause}
             GROUP BY v.iata_code
-            ORDER BY visit_count DESC, MAX(v.visit_date) DESC
+            ORDER BY ${topAirportsOrderExpr}
             LIMIT 10`
           )
           .bind(...bindParams);
@@ -5965,19 +6105,6 @@ async function handleRequest(request, env, ctx, url) {
             ${whereClause}
             GROUP BY a.country
             ORDER BY visit_count DESC`
-          )
-          .bind(...bindParams);
-
-        const byYearStmt = db
-          .prepare(
-            `SELECT
-              SUBSTR(v.visit_date, 1, 4) AS year,
-              COUNT(*) AS visit_count,
-              COUNT(DISTINCT v.iata_code) AS unique_airports
-            FROM airport_visits v
-            ${whereClause}
-            GROUP BY year
-            ORDER BY year DESC`
           )
           .bind(...bindParams);
 
@@ -5999,14 +6126,27 @@ async function handleRequest(request, env, ctx, url) {
           )
           .bind(...bindParams);
 
-        // Execute all 5 analytical queries in a single D1 round-trip using db.batch()
-        const [summaryRes, topAirportsRes, countriesRes, byYearRes, flightsRes] = await db.batch([
-          summaryStmt,
-          topAirportsStmt,
-          countriesStmt,
-          byYearStmt,
-          flightsStmt,
-        ]);
+        const batchStmts = [summaryStmt, topAirportsStmt, countriesStmt, flightsStmt];
+        if (isAuthenticated) {
+          batchStmts.push(
+            db
+              .prepare(
+                `SELECT
+                  SUBSTR(v.visit_date, 1, 4) AS year,
+                  COUNT(*) AS visit_count,
+                  COUNT(DISTINCT v.iata_code) AS unique_airports
+                FROM airport_visits v
+                ${whereClause}
+                GROUP BY year
+                ORDER BY year DESC`
+              )
+              .bind(...bindParams)
+          );
+        }
+
+        // Execute analytical queries in a single D1 round-trip using db.batch()
+        const [summaryRes, topAirportsRes, countriesRes, flightsRes, byYearRes] =
+          await db.batch(batchStmts);
 
         // Calculate total distance flown (explicit origin->dest legs + sequential visits fallback)
         let totalDistanceKm = 0;
@@ -6045,19 +6185,23 @@ async function handleRequest(request, env, ctx, url) {
           total_visits: summary.total_visits || 0,
           unique_airports: summary.unique_airports || 0,
           unique_countries: summary.unique_countries || 0,
-          first_visit_date: summary.first_visit_date || null,
-          last_visit_date: summary.last_visit_date || null,
+          first_visit_date: isAuthenticated ? summary.first_visit_date || null : null,
+          last_visit_date: isAuthenticated ? summary.last_visit_date || null : null,
           total_distance_km: totalDistanceKm,
           total_distance_miles: totalDistanceMiles,
           most_visited_airports: topAirportsRes.results || [],
           countries_visited: countriesRes.results || [],
-          visits_by_year: byYearRes.results || [],
+          visits_by_year: isAuthenticated ? byYearRes?.results || [] : [],
         };
 
         const response = Response.json(statsPayload, {
-          headers: cacheHeaders({}, bypassEdgeCache),
+          headers: cacheHeaders(
+            {},
+            skipEdgeCache,
+            isAuthenticated || attemptedAuth
+          ),
         });
-        if (!bypassEdgeCache) {
+        if (!skipEdgeCache) {
           ctx.waitUntil(cache.put(cacheKey, response.clone()));
         }
         return response;

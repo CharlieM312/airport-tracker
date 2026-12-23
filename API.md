@@ -260,13 +260,15 @@ Admin endpoints for approving, rejecting, renaming, or deleting user accounts:
 
 ## Public Read Endpoints
 
+> **Privacy Note:** Unauthenticated requests receive `null` for `visit_date`, `last_visit_date`, and `first_visit_date` (and `[]` for `visits_by_year`), and paginate strictly by numeric visit `id` in `x-next-cursor`. Authenticated callers (sending `Authorization: Bearer <token>` or the `__Host-atk_session` cookie) receive full visit dates with `Cache-Control: private, no-store`.
+
 ### 3. `GET /api/visits`
-Returns visits ordered by `visit_date DESC`, joined with the `airports` reference table for coordinates and location details.
+Returns visits joined with the `airports` reference table for coordinates and location details (`visit_date` is `null` unless authenticated).
 
 **Query Parameters:**
 - `username` *(optional)*: Filter visits by username (uses composite index `idx_visits_user_date`).
 - `limit` *(optional)*: Max records to return (default `100`, max `500`).
-- `before` *(optional)*: Keyset cursor pagination (`YYYY-MM-DD:<id>` returned in the `x-next-cursor` response header, or `YYYY-MM-DD`). Ordered by `visit_date DESC, id DESC` so multiple flights on the same date are never skipped across pages.
+- `before` *(optional)*: Keyset cursor pagination (`<id>` for unauthenticated callers, or `YYYY-MM-DD:<id>` / `YYYY-MM-DD` for authenticated callers, returned in the `x-next-cursor` response header).
 
 **Example Response (`200 OK`):**
 ```json

@@ -22,7 +22,7 @@
     "@vitest/coverage-v8": "5.1.2",
     "eslint": "^10.17.0",
     "eslint-formatter-summary": "^2.0.2",
-    "vite": "^8.4.4",
+    "vite": "^8.4.5",
     "vitest": "^5.1.2",
     "wrangler": "^4.176.1"
   },

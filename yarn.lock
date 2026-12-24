@@ -1152,7 +1152,7 @@ __metadata:
     eslint-formatter-summary: "npm:^2.0.2"
     vite: "npm:^8.4.5"
     vitest: "npm:^5.1.2"
-    wrangler: "npm:^4.176.1"
+    wrangler: "npm:^4.176.2"
   languageName: unknown
   linkType: soft
 
@@ -2213,6 +2213,28 @@ __metadata:
   languageName: node
   linkType: hard
 
+"miniflare@npm:5.20261217.1":
+  version: 5.20261217.1
+  resolution: "miniflare@npm:5.20261217.1"
+  dependencies:
+    "@cloudflare/workers-types": "npm:5.20261217.1"
+    "@cspotcode/source-map-support": "npm:0.8.1"
+    "@types/ws": "npm:8.5.10"
+    sharp: "npm:0.35.5"
+    undici: "npm:8.13.1"
+    workerd: "npm:1.20261217.1"
+    ws: "npm:8.23.1"
+    youch: "npm:4.1.0-beta.10"
+    zod: "npm:4.6.6"
+  peerDependencies:
+    kerberos: ^2.0.0
+  peerDependenciesMeta:
+    kerberos:
+      optional: true
+  checksum: 10c0/d34580eba774dcf456d0a5a694b43f382fbb668a71d84cf8ca21e277ffc264f1423c3c0a7ce71074ca11fc9d36be10d212d7701bb1b8b461803d3191f4a7b459
+  languageName: node
+  linkType: hard
+
 "minimatch@npm:^11.0.5":
   version: 11.0.9
   resolution: "minimatch@npm:11.0.9"
@@ -2955,9 +2977,9 @@ __metadata:
   languageName: node
   linkType: hard
 
-"wrangler@npm:^4.176.1":
-  version: 4.176.1
-  resolution: "wrangler@npm:4.176.1"
+"wrangler@npm:^4.176.2":
+  version: 4.176.2
+  resolution: "wrangler@npm:4.176.2"
   dependencies:
     "@cloudflare/kv-asset-handler": "npm:0.5.1"
     "@cloudflare/unenv-preset": "npm:2.16.2"
@@ -2969,7 +2991,7 @@ __metadata:
     devtools-protocol: "npm:0.0.1182435"
     esbuild: "npm:0.28.2"
     fsevents: "npm:2.3.3"
-    miniflare: "npm:5.20261217.0"
+    miniflare: "npm:5.20261217.1"
     path-to-regexp: "npm:6.3.0"
     undici: "npm:8.13.1"
     unenv: "npm:2.0.0-rc.24"
@@ -2981,7 +3003,7 @@ __metadata:
     cf-wrangler: ./bin/cf-wrangler.js
     wrangler: ./bin/wrangler.js
     wrangler2: ./bin/wrangler.js
-  checksum: 10c0/99f5496dffb996fd057bdf3fa3154cb9275f2d063820d001eda30ff5430bdc487e2b44b69481bf19b1d17f04009f798b221a3d5d52b98d21db02a59635f733af
+  checksum: 10c0/5a9a06ef3ff305d8f5b6407f74a7e446aceb3244becfc14c52f92f9945be6807eefec496001e0a20ea067a9d7d4ac4a1c46620db69c02c881ee80c1909cdbd08
   languageName: node
   linkType: hard
 

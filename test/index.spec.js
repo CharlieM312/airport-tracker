@@ -797,7 +797,12 @@ describe("airport tracker worker", () => {
 			body: JSON.stringify({ status: "approved" }),
 		});
 
-		// Subsequent OAuth login with fresh CSRF state issues a session token (200)
+		// OAuth provider MFA is trusted even when the user also has authenticator TOTP enabled.
+		await env.DB.prepare("UPDATE users SET totp_secret = ? WHERE username = ?")
+			.bind("JBSWY3DPEHPK3PXP", oauthPending.username)
+			.run();
+
+		// Subsequent OAuth login with fresh CSRF state issues a session token without a TOTP code (200)
 		const secondState = (
 			await (await fetchWithOidcEnv("http://example.com/api/oauth/providers?provider=google")).json()
 		).state;

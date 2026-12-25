@@ -2191,28 +2191,6 @@ __metadata:
   languageName: node
   linkType: hard
 
-"miniflare@npm:5.20261217.0":
-  version: 5.20261217.0
-  resolution: "miniflare@npm:5.20261217.0"
-  dependencies:
-    "@cloudflare/workers-types": "npm:5.20261217.1"
-    "@cspotcode/source-map-support": "npm:0.8.1"
-    "@types/ws": "npm:8.5.10"
-    sharp: "npm:0.35.5"
-    undici: "npm:8.13.1"
-    workerd: "npm:1.20261217.1"
-    ws: "npm:8.23.1"
-    youch: "npm:4.1.0-beta.10"
-    zod: "npm:4.6.6"
-  peerDependencies:
-    kerberos: ^2.0.0
-  peerDependenciesMeta:
-    kerberos:
-      optional: true
-  checksum: 10c0/8db44ac5d590289b9375814ffb9881b21fc1696569dedafb114845445189ab1d2c696652f11460e6eb9ce6334179dbb056f07a3b51812b004193bde5056c8f23
-  languageName: node
-  linkType: hard
-
 "miniflare@npm:5.20261217.1":
   version: 5.20261217.1
   resolution: "miniflare@npm:5.20261217.1"

@@ -3719,50 +3719,6 @@ async function handleRequest(request, env, ctx, url) {
             );
           }
 
-          // Enforce Authenticator TOTP whenever enabled on the user's account (only check lockout when TOTP is required)
-          if (user.totp_secret) {
-            const lockoutResponse = checkAccountLockout(user, db);
-            if (lockoutResponse) return lockoutResponse;
-
-            if (!body.totp_code) {
-              return respond(
-                { error: "6-digit Authenticator code required", requires_totp: true },
-                { status: 401 }
-              );
-            }
-            const totpCheck = await verifyTotpWithStep(
-              user.totp_secret,
-              body.totp_code,
-              user.last_totp_step
-            );
-            if (!totpCheck.valid) {
-              const failInfo = await recordFailedLoginAttempt(db, user);
-              if (failInfo && failInfo.locked) {
-                return respond(
-                  {
-                    error:
-                      "Too many failed Authenticator code attempts. Account locked for 15 minutes.",
-                    locked: true,
-                    retry_after_seconds: Math.ceil(LOCKOUT_DURATION_MS / 1000),
-                  },
-                  { status: 429 }
-                );
-              }
-              return respond(
-                {
-                  error: totpCheck.replayed
-                    ? "This 6-digit Authenticator code has already been used. Wait for the next code."
-                    : "Invalid 6-digit Authenticator code",
-                },
-                { status: 401 }
-              );
-            }
-            await db
-              .prepare("UPDATE users SET last_totp_step = ? WHERE username = ?")
-              .bind(totpCheck.matchedStep, user.username)
-              .run();
-          }
-
           await clearFailedLoginAttempts(db, user.username);
           const session = await createUserSession(db, request, user.username);
           const sessionCookie = buildSessionCookieHeader(request, session.token);
